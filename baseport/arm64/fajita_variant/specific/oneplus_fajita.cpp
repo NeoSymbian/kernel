@@ -62,6 +62,22 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x861e0000, 0x00020000, 2 },		// the command DB, candidate 2: the downstream DT's qcom,cmd-db@861e0000
 	{ 0x0ae94000, 0x00001000, 1 },		// DSI0 controller (+0x400 its PHY): DCS to the panel (qcom_dsi.cpp, OP8)
 	{ 0x9c0e1000, 0x00001000, 2 },		// ABL's DSI command packet page (DMA_BASE at handoff; RAM, not ours)
+	// OP10, the modem (sdm845_assp's copies of the Pixel's telephony drivers; the same blocks as SDM670's)
+	{ 0x86000000, 0x00200000, 2 },		// SMEM, shared with the modem and the DSPs (qcom_smem.cpp; DTB no-map)
+	{ 0x01f43000, 0x00001000, 1 },		// TCSR mutex 3: SMEM's hardware lock
+	{ 0x17990000, 0x00001000, 1 },		// APCS IPC doorbell to the remote processors (qcom_ipc.h)
+	{ 0x0c300000, 0x00001000, 1 },		// AOP message RAM: QMP (qcom_qmp.cpp)
+	{ 0x04080000, 0x00001000, 1 },		// modem QDSP6 subsystem registers (qcom_mss.cpp)
+	{ 0x04180000, 0x00001000, 1 },		// modem RMB: the MBA's command/status registers
+	{ 0x01f63000, 0x00003000, 1 },		// TCSR: the modem's AXI halt ports (q6 +0, nc +0x1000, modem +0x2000)
+	{ 0x0c2b0000, 0x00001000, 1 },		// AOSS clock controller: mss_restart
+	{ 0x0b2e0000, 0x00001000, 1 },		// PDC global: sync resets (modem bit 9 at +0x100)
+	{ 0x0018a000, 0x00001000, 1 },		// GCC: the modem's AHB/AXI clock branches
+	{ 0x00134000, 0x00001000, 1 },		// GCC: prng AHB branch (status)
+	{ 0x00138000, 0x00001000, 1 },		// GCC: boot ROM AHB branch (status)
+	{ 0x00793000, 0x00001000, 1 },		// PRNG, execution-environment view (qcom_telhal.cpp HAL Prng 0x4e23)
+	{ 0x01e04000, 0x0002c000, 1 },		// GSI, IPA's DMA engine (qcom_ipa.cpp; read only once IPA is clocked)
+	{ 0x01e40000, 0x00009000, 1 },		// IPA registers + its shared memory
 	{ 0x9f7e0000, 0x00020000, 2 },		// the log ring (a64_dbgmon.cpp lastlog): the tail of cont_splash (survives a
 										// reset on the Pixel; unverified here)
 	};

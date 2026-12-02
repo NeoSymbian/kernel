@@ -60,6 +60,8 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x0c3f0000, 0x00001000, 1 },		// AOP message RAM: the command DB's address at +0xc (qcom_rpmh.cpp CmdDbBase)
 	{ 0x85fe0000, 0x00020000, 2 },		// the command DB, candidate 1: mainline sdm845.dtsi (removed_region, no-map)
 	{ 0x861e0000, 0x00020000, 2 },		// the command DB, candidate 2: the downstream DT's qcom,cmd-db@861e0000
+	{ 0x0ae94000, 0x00001000, 1 },		// DSI0 controller (+0x400 its PHY): DCS to the panel (qcom_dsi.cpp, OP8)
+	{ 0x9c0e1000, 0x00001000, 2 },		// ABL's DSI command packet page (DMA_BASE at handoff; RAM, not ours)
 	{ 0x9f7e0000, 0x00020000, 2 },		// the log ring (a64_dbgmon.cpp lastlog): the tail of cont_splash (survives a
 										// reset on the Pixel; unverified here)
 	};

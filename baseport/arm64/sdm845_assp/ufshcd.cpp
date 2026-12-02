@@ -1090,16 +1090,23 @@ TInt A64BlkDev_Probe()									// "blk init": adopt the bootloader's link
 	return InitResult = Adopt();
 	}
 
-TInt A64BlkDev_Read(TUint64 aLba, TInt aCount, TUint8* aBuf)	// 512-byte sectors of the selected LUN
+TInt Ufs_ReadPart(TInt aLun, TUint64 aLba, TInt aCount, TUint8* aBuf)	// 512-byte sectors of any LUN, read only
 	{
 	if (InitResult != KErrNone)
 		return KErrNotReady;
+	if (aLun < 0 || aLun >= KLuns)
+		return KErrArgument;
 	TLock lock;
-	const TLun& l = Luns[Cur];
+	const TLun& l = Luns[aLun];
 	const TUint32 per = l.iBlockSize / KA64BlkSector;
 	if (!l.iBlocks || aCount <= 0 || aLba + aCount > (TUint64)l.iBlocks * per)
 		return KErrArgument;
-	return ReadRetry(Cur, aLba * KA64BlkSector, aCount * KA64BlkSector, aBuf);
+	return ReadRetry(aLun, aLba * KA64BlkSector, aCount * KA64BlkSector, aBuf);
+	}
+
+TInt A64BlkDev_Read(TUint64 aLba, TInt aCount, TUint8* aBuf)	// 512-byte sectors of the selected LUN
+	{
+	return Ufs_ReadPart(Cur, aLba, aCount, aBuf);
 	}
 
 // "blk info" (and Volume Up): the state, read only
@@ -1129,26 +1136,23 @@ void A64BlkDump()
 	}
 
 // one LUN's GPT, in its own block size: a line per partition
-static void ListGpt(TInt aLun)
+// a LUN's GPT entries in use, one aFn call each (under Lock): "blk luns" and Ufs_FindPart. KErrNotFound: no GPT;
+// KErrCorrupt: an entry size that doesn't divide the block
+typedef void (*TGptFn)(TAny* aCtx, TInt aLun, TInt aIndex, const TDesC8& aName, TUint64 aFirst, TUint64 aLast);
+static TInt ScanGpt(TInt aLun, TGptFn aFn, TAny* aCtx)
 	{
 	const TLun& l = Luns[aLun];
-	A64Mon_Say("lun %d: %d blocks of %d, %d MB", aLun, l.iBlocks, l.iBlockSize, (TInt)((TUint64)l.iBlocks * l.iBlockSize >> 20));
 	if (ReadBlocks(aLun, 1, 1) != KErrNone || memcompare(Data, 8, (const TUint8*)"EFI PART", 8) != 0)
-		{
-		A64Mon_Say("lun %d: no GPT", aLun);
-		return;
-		}
+		return KErrNotFound;
 	TUint32 lba = (TUint32)*(TUint64*)(Data + 72), n = *(TUint32*)(Data + 80), size = *(TUint32*)(Data + 84);
 	if (size < 128 || l.iBlockSize % size)
-		{
-		A64Mon_Say("lun %d: GPT entry size %d", aLun, size);
-		return;
-		}
+		return KErrCorrupt;
 	const TUint32 per = l.iBlockSize / size;
 	for (TUint32 i = 0; i < n && i < 256; ++i)
 		{
-		if (i % per == 0 && ReadBlocks(aLun, lba + i / per, 1) != KErrNone)
-			return;
+		TInt r;
+		if (i % per == 0 && (r = ReadBlocks(aLun, lba + i / per, 1)) != KErrNone)
+			return r;
 		const TUint8* p = Data + (i % per) * size;
 		TUint64 first = *(const TUint64*)(p + 32), last = *(const TUint64*)(p + 40);
 		if (!first)
@@ -1156,9 +1160,60 @@ static void ListGpt(TInt aLun)
 		TBuf8<40> name;
 		for (TInt c = 0; c < 36 && p[56 + 2 * c]; ++c)
 			name.Append(p[56 + 2 * c]);
-		A64Mon_Say("lun %d #%d %S %d..%d %d MB", aLun, i, &name, (TInt)first, (TInt)last,
-			(TInt)((last - first + 1) * l.iBlockSize >> 20));
+		aFn(aCtx, aLun, i, name, first, last);
 		}
+	return KErrNone;
+	}
+
+static void SayPart(TAny*, TInt aLun, TInt aIndex, const TDesC8& aName, TUint64 aFirst, TUint64 aLast)
+	{
+	A64Mon_Say("lun %d #%d %S %d..%d %d MB", aLun, aIndex, &aName, (TInt)aFirst, (TInt)aLast,
+		(TInt)((aLast - aFirst + 1) * Luns[aLun].iBlockSize >> 20));
+	}
+
+static void ListGpt(TInt aLun)
+	{
+	const TLun& l = Luns[aLun];
+	A64Mon_Say("lun %d: %d blocks of %d, %d MB", aLun, l.iBlocks, l.iBlockSize, (TInt)((TUint64)l.iBlocks * l.iBlockSize >> 20));
+	TInt r = ScanGpt(aLun, SayPart, NULL);
+	if (r == KErrNotFound)
+		A64Mon_Say("lun %d: no GPT", aLun);
+	else if (r == KErrCorrupt)
+		A64Mon_Say("lun %d: bad GPT entry size", aLun);
+	}
+
+// OP10: the modem's partitions by GPT name on any LUN (modem_a and vendor_a on LUN 4, modemst1/2, fsg, fsc on LUN 5),
+// read only: neither "blk lun" (Cur) nor the write path (system_b on KWriteLun) is involved
+struct TFind { const char* iName; TInt iHits, iLun; TUint64 iFirst, iLast; };
+
+static void FindPart(TAny* aCtx, TInt aLun, TInt, const TDesC8& aName, TUint64 aFirst, TUint64 aLast)
+	{
+	TFind& f = *(TFind*)aCtx;
+	TInt n = 0;
+	while (f.iName[n])
+		++n;
+	if (aName.Length() != n || memcompare(aName.Ptr(), n, (const TUint8*)f.iName, n) != 0)
+		return;
+	++f.iHits;
+	f.iLun = aLun, f.iFirst = aFirst, f.iLast = aLast;
+	}
+
+TInt Ufs_FindPart(const char* aName, TInt& aLun, TUint64& aFirst, TUint64& aCount)
+	{
+	if (InitResult != KErrNone)
+		return KErrNotReady;
+	TLock lock;
+	TFind f = { aName, 0, 0, 0, 0 };
+	for (TInt lun = 0; lun < KLuns; ++lun)
+		if (Luns[lun].iBlocks)
+			ScanGpt(lun, FindPart, &f);
+	if (f.iHits != 1)
+		return f.iHits ? KErrAlreadyExists : KErrNotFound;	// exactly once, as Parts[] is found
+	const TUint32 per = Luns[f.iLun].iBlockSize / KA64BlkSector;
+	aLun = f.iLun;
+	aFirst = f.iFirst * per;
+	aCount = (f.iLast - f.iFirst + 1) * per;
+	return KErrNone;
 	}
 
 static TBool Is(const TDesC8& aWord, const char* aLit)
@@ -1203,6 +1258,18 @@ TInt A64BlkDev_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum, TDes
 				ListGpt(lun);
 		aOut.Append((const TUint8*)"ufs: luns done", 14);
 		return KErrNone;
+		}
+	if (Is(aArg[1], "part") && aArgc >= 3)					// "part NAME": a partition's LUN and 512-byte sectors (OP10)
+		{
+		TBuf8<40> name;
+		name.Copy(aArg[2].Left(39));
+		name.Append(0);
+		TInt lun = 0;
+		TUint64 first = 0, count = 0;
+		TInt r = Ufs_FindPart((const char*)name.Ptr(), lun, first, count);
+		A64Device_Format(aOut, "ufs: part %S -> %d: lun %d, sectors %d + %d (%d KB)", &aArg[2], r, lun, (TInt)first,
+			(TInt)count, (TInt)(count / 2));
+		return r;
 		}
 	if (Is(aArg[1], "lun") && aArgc >= 3)
 		{

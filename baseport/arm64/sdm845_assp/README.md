@@ -9,3 +9,9 @@ driver is copied here from `sdm670_assp` when the stage that needs it comes, wit
 A fix to a shared block goes into both copies until the two folders are merged.
 
 Empty in OP2: the board boots on the framebuffer console with no SoC drivers.
+
+OP10 (the modem, 2026-12-03) copied the telephony drivers: `qcom_smem`, `qcom_smp2p`, `qcom_qmp`, `qcom_fat16`,
+`qcom_glink`, `qcom_llcc`, `qcom_pas`, `qcom_adsp`, `qcom_ipa`, `qcom_mss`, `qcom_telhal`, `qcom_telmon` (+ `qcom_ipc.h`,
+`qcom_wcn3990.h`). What differs from `sdm670_assp`: the 6T's carve-outs (mpss, mba, adsp, ipa-fw, WLAN MSA), the ADSP
+doorbell bits 8/10, SDM845's LLCC slice table, no SMEM 134 board record, no Wi-Fi supplies or driver (OP11), and the
+partitions read by GPT name on any UFS LUN (`ufshcd.cpp` `Ufs_FindPart`/`Ufs_ReadPart`, read only).

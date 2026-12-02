@@ -13,6 +13,11 @@ TInt Ufs_DmeSet(TUint32 aAttr, TUint32 aSel, TUint32 aVal, TBool aPeer = EFalse)
 void Ufs_Log(const char* aFmt, ...);							// "[ufs] ..." in the log and in "blk info"
 void Ufs_Delay(TInt aUs);										// busy below 1 ms, else sleeps (thread context)
 
+// ---- read-only partition access for the modem (OP10: qcom_fat16.cpp, qcom_telhal.cpp), thread context
+TInt Ufs_FindPart(const char* aName, TInt& aLun, TUint64& aFirst, TUint64& aCount);	// GPT name, once on any LUN;
+																				// 512-byte sectors
+TInt Ufs_ReadPart(TInt aLun, TUint64 aLba, TInt aCount, TUint8* aBuf);			// 512-byte sectors of a LUN
+
 // ---- the vendor (strong definitions in qcom_ufs.cpp), in the order the core calls them
 TBool UfsVop_Clocked();				// may the host's registers be touched (power domain and interface clock on)?
 TInt UfsVop_PowerUp();				// supplies, power domain, clocks, bus votes

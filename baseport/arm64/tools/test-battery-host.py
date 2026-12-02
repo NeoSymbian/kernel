@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Actual-source read-only PM660 battery regression harness (no target hardware)."""
+"""Actual-source read-only battery regression harness (no target hardware): the Pixel's PM660 driver and the 6T's
+bq27xxx + PMI8998 driver."""
 import os
 from pathlib import Path
 import subprocess
@@ -70,6 +71,49 @@ puts("PASS: battery actual-source identity, readiness, shadows/retry bounds, end
 ''',
 }
 
+FAJITA = {
+    'include/kernel/kern_priv.h': FILES['include/kernel/kern_priv.h'].replace('typedef bool TBool;', 'typedef bool TBool;typedef short TInt16;typedef unsigned short TUint16;typedef unsigned TUint;').replace('KErrNotReady=-18,', 'KErrNotReady=-18,KErrAccessDenied=-21,KErrNotFound=-1,').replace('namespace Kern {', 'namespace Kern { inline void NanoWait(unsigned){}'),
+    'include/a64_device.h': FILES['include/a64_device.h'],
+    'include/a64_dbgmon.h': FILES['include/a64_dbgmon.h'],
+    'test.cpp': r'''
+#include <kernel/kern_priv.h>
+#include <map>
+#include <cassert>
+#include <cstdarg>
+#include <cstdio>
+static std::map<unsigned,int> pmi;                 // SID 2 registers
+static std::map<unsigned,int> words;               // gauge commands
+static int devtype, opened, writes, badaddr;
+int Spmi_Version(){return 0x50000000;}
+int Spmi_Read(unsigned sid,unsigned addr){assert(sid==2);return pmi.count(addr)?pmi[addr]:-1;}
+int I2c_Open(TInt e,unsigned long se,TInt khz){assert(e==1&&se==0xa88000&&khz==100);++opened;return 3;}
+int I2c_Xfer(TInt e,unsigned addr,const unsigned char* w,int wn,unsigned char* r,int rn){
+  assert(e==1); if(addr!=0x55){++badaddr;return -1;}
+  if(wn==3){assert(w[0]==0&&w[1]==1&&w[2]==0&&rn==0);++writes;return 0;}     // DEVICE_TYPE: the only write
+  assert(wn==1&&rn==2);int v=w[0]==0?devtype:(words.count(w[0])?words[w[0]]:-1);if(v<0)return -1;r[0]=v&0xff;r[1]=v>>8;return 0;}
+void A64Device_Format(TDes8& d,const char* f,...){char b[256];va_list a;va_start(a,f);vsnprintf(b,sizeof(b),f,a);va_end(a);d.text+=b;}
+void A64Mon_Say(const char*,...){}
+#include "fajita_battery.cpp"
+static void reset(int type){Map=0;DeviceType=-1;Opened=-18;devtype=type;opened=writes=badaddr=0;pmi.clear();words.clear();
+  unsigned ra[]={0x104,0x105,0x1310,0x160b,0x1006,0x1007};int rv[]={0x51,0x15,0x10,0x11,2,0};for(int i=0;i<6;++i)pmi[ra[i]]=rv[i];}
+int main(){unsigned a[8];
+reset(0x0541);words[0x08]=4012;words[0x2c]=73;assert(A64BatteryRead(a)==0&&a[0]==1&&a[1]==63&&a[2]==1&&a[3]==73&&a[4]==4012000&&a[5]==1&&a[6]==1&&a[7]==2);
+assert(writes==1&&opened==1&&badaddr==0);A64BatteryRead(a);assert(writes==1&&opened==1);          // identified once
+reset(0x0421);words[0x04]=3900;words[0x1c]=55;assert(A64BatteryRead(a)==0&&a[3]==55&&a[4]==3900000);  // the bq27411 map
+reset(0x0541);words[0x08]=3900;words[0x2c]=101;A64BatteryRead(a);assert(!(a[1]&2)&&(a[1]&4));        // SOC out of range
+reset(0x0541);words[0x08]=1200;words[0x2c]=50;A64BatteryRead(a);assert(a[2]==0&&!(a[1]&6)&&a[7]==3);   // no sane cell
+reset(0x1234);A64BatteryRead(a);assert(Map==0&&!(a[1]&7)&&(a[1]&24));                                // unknown gauge: charger only
+reset(0x0541);words[0x08]=4000;words[0x2c]=50;pmi[0x105]=0x1b;A64BatteryRead(a);assert(a[1]==7);       // not a PMI8998: no charger
+for(int phase=0;phase<8;++phase){reset(0x0541);words[0x08]=4000;words[0x2c]=50;pmi[0x1006]=phase;A64BatteryRead(a);assert(a[7]==(phase<=4?2:phase<=6?4:3));}
+reset(0x0541);words[0x08]=4000;words[0x2c]=50;pmi[0x160b]=0;A64BatteryRead(a);assert(a[7]==1&&a[6]==0);
+reset(0x0541);assert(Word(0x00)==KErrAccessDenied||Map==0);A64BatteryRead(a);assert(Word(0x00)==KErrAccessDenied&&Word(0x3c)==KErrAccessDenied);
+reset(0x0541);words[0x08]=4000;words[0x2c]=50;TDes8 out;assert(A64Battery_Hal(&out)==0&&out.data.size()==32&&out.data[12]==50);
+TDes8 d;assert(BatteryStatus(d)==EA64DevPartial&&d.text.find("bq27541")!=std::string::npos);
+assert(badaddr==0);
+puts("PASS: fajita battery: both gauge maps, DEVICE_TYPE once, the command allow-list, ranges, PMI8998 identity, charge states, wire format");}
+''',
+}
+
 def main():
     source=Path(__file__).resolve().parents[1]/"sdm670_assp"
     with tempfile.TemporaryDirectory(prefix="neo-battery-") as directory:
@@ -78,5 +122,13 @@ def main():
             p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(content)
         binary=root/"test"
         subprocess.run([os.environ.get("CXX","c++"),"-std=c++11","-Wall","-Wextra","-I",str(root/"include"),"-I",str(source),str(root/"test.cpp"),"-o",str(binary)],check=True)
+        subprocess.run([str(binary)],check=True)
+    source=Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix="neo-battery-fajita-") as directory:
+        root=Path(directory)
+        for name,content in FAJITA.items():
+            p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(content)
+        binary=root/"test"
+        subprocess.run([os.environ.get("CXX","c++"),"-std=c++11","-Wall","-Wextra","-I",str(root/"include"),"-I",str(source/"sdm845_assp"),"-I",str(source/"fajita_variant/specific"),str(root/"test.cpp"),"-o",str(binary)],check=True)
         subprocess.run([str(binary)],check=True)
 if __name__=="__main__": main()

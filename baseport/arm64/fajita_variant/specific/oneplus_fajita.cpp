@@ -48,6 +48,7 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x00118000, 0x00001000, 1 },		// GCC: QUP wrapper 1 AHB branches, SE4 branch + RCG (fajita_touch.cpp)
 	{ 0x00152000, 0x00001000, 1 },		// GCC: APCS clock branch enable vote 1 (QUP wrapper 1, SE4)
 	{ 0x00a90000, 0x00004000, 1 },		// GENI SE12 (QUP wrapper 1 SE4): the touchscreen's I2C
+	{ 0x00a88000, 0x00004000, 1 },		// GENI SE10 (QUP wrapper 1 SE2): the fuel gauge's I2C (fajita_battery.cpp)
 	{ 0x03931000, 0x00002000, 1 },		// TLMM north: gpio49, gpio50 (I2C SDA/SCL, qup12)
 	{ 0x03963000, 0x00001000, 1 },		// TLMM north: gpio99 (touch reset)
 	{ 0x03558000, 0x00001000, 1 },		// TLMM east: gpio88 (touch 1.8 V enable)

@@ -5,9 +5,9 @@
 // - the fuel gauge: a TI bq27xxx at I2C 0x55 on QUP SE10 (0xa88000). OnePlus marks PMI8998's own gauge
 //   "oem,use_external_fg" (live DT), so this chip is the real one. bq27541 or bq27411: told apart by DEVICE_TYPE;
 // - the charger: PMI8998's SMB2 block at SPMI SID 2, the same registers as the Pixel's PM660 (copied logic).
-// Read only. The one write on the bus is the gauge's DEVICE_TYPE control command (a read-type subcommand); never
+// The gauge is only read: the one write on its bus is the DEVICE_TYPE control command (a read-type subcommand); never
 // sealed/unsealed, no data flash, no other address (the SMB1355 chargers at 0x08/0x0c and the Dash MCU at 0x26 share
-// the bus). PMI8998 is only read.
+// the bus). PMI8998 gets two writes, from ChargerTick below: its charge current and its USB input limit.
 #include <kernel/kern_priv.h>
 #include "qcom_spmi.h"
 #include "qcom_geni_i2c.h"
@@ -17,6 +17,7 @@
 TInt A64BatteryRead(TUint32 aWords[8]);
 TInt A64Battery_Hal(TAny* aDescriptor);
 void A64BatteryDump();
+void ChargerTick();
 
 const TInt KEngine = 1;									// qcom_geni_i2c.cpp: engine 1 = SE10
 const unsigned long KSe10 = 0x00a88000;
@@ -117,6 +118,55 @@ TInt A64BatteryRead(TUint32 a[8])
 	return a[1] ? KErrNone : KErrNotReady;
 	}
 
+// The charger (owner, 2026-12-02: make it charge, conservatively). ABL leaves PMI8998 charging on (its enable pin)
+// but its fast-charge current at 0 mA, so the battery never charges. ChargerTick (every 10 s, fajita_charger.cpp)
+// sets 1 A (Linux's qcom_pmi8998_charger.c caps the OnePlus 6/6T at 1 A too) while the gauge reads 2..43 C, back to
+// 0 at <= 0 or >= 45 C (the DT's warm limit) or when the gauge can't be read; and the USB input limit from the port
+// type. The float voltage (ABL's 4.3425 V), the enable pin, recharge and the watchdog stay ABL's.
+// shortcut: no step charging or software full detection (OnePlus's op,sw-* in the DT): the hardware terminates;
+// 1 A / 4.34 V sit well inside the DT's 1950 mA / 4.40 V.
+const TUint32 KFcc = 0x1061, KIcl = 0x1370, KApsdDone = 0x1307, KApsd = 0x1308;
+const TInt KFccOn = 1000 / 25, KIclSdp = 500 / 25, KIclHigh = 1500 / 25;	// 25 mA per step
+static const char* ChargeWhy = "not started";
+
+// may the battery charge at aDeciC (0.1 C)? aWasOn: it is charging now (2 C of hysteresis around the limits)
+TBool ChargeAllowed(TBool aGaugeOk, TInt aDeciC, TBool aWasOn)
+	{
+	if (!aGaugeOk)
+		return EFalse;
+	return aWasOn ? aDeciC > 0 && aDeciC < 450 : aDeciC >= 20 && aDeciC <= 430;
+	}
+
+// the input limit for an APSD result: a charging port (CDP, bit 2) or a charger (DCP, bit 3) 1.5 A, else 500 mA
+TInt IclFor(TInt aApsd) { return aApsd >= 0 && (aApsd & 0x0c) ? KIclHigh : KIclSdp; }
+
+void ChargerTick()
+	{
+	if (Spmi_Version() < 0 || Byte(0x0104) != KPmicType || Byte(0x0105) != KPmiSubtype)
+		return;											// not the charger we know: nothing is written
+	Identify();
+	TInt t = Word(Map ? Map->iTemp : 0), mv = Word(Map ? Map->iVolt : 0), fcc = Byte(KFcc);
+	if (fcc < 0)
+		return;
+	const TBool ok = Map && t >= 0 && mv >= 2500 && mv <= 4600;
+	const TInt deci = ok ? t - 2731 : 0;
+	const TBool on = ChargeAllowed(ok, deci, fcc == KFccOn);
+	ChargeWhy = on ? "charging allowed" : !ok ? "blocked: no gauge reading" : deci < 225 ? "blocked: cold" :
+		"blocked: hot";
+	const TInt want = on ? KFccOn : 0;
+	if (fcc != want)
+		Kern::Printf("[charger] current %d -> %d mA (%s, %d.%d C): %d", fcc * 25, want * 25, ChargeWhy, deci / 10,
+			(deci < 0 ? -deci : deci) % 10, Spmi_Write(KSid, KFcc, want));
+	const TInt done = Byte(KApsdDone);
+	if ((Byte(0x1310) & 0x10) && done > 0 && (done & 1))
+		{
+		const TInt apsd = Byte(KApsd), icl = IclFor(apsd), cur = Byte(KIcl);
+		if (cur >= 0 && cur != icl)
+			Kern::Printf("[charger] USB input limit %d -> %d mA (APSD 0x%x): %d", cur * 25, icl * 25, apsd,
+				Spmi_Write(KSid, KIcl, icl));
+		}
+	}
+
 TInt A64Battery_Hal(TAny* aDescriptor)
 	{
 	TUint32 words[8];
@@ -151,9 +201,11 @@ void A64BatteryDump()
 		A64Mon_Say("battery PMI8998: type 0x%x subtype 0x%x; FG voltage %d mV; charger phase 0x%x faults 0x%x usb 0x%x "
 			"path 0x%x", Byte(0x0104), Byte(0x0105), lo >= 0 && hi >= 0 ? (TInt)((TUint64)(lo | hi << 8) * 122070 /
 			1000000) : -1, Byte(0x1006), Byte(0x1007), Byte(0x1310), Byte(0x160b));
-		// WD_CFG b0/b1 = watchdog on / on plug-in (read only: nothing pets it)
+		// WD_CFG b0/b1 = watchdog on / on plug-in (left off: nothing pets it)
 		A64Mon_Say("battery charger watchdog: cfg 0x%x timeouts 0x%x status 0x%x; CHGR_CFG2 0x%x", Byte(0x1651),
 			Byte(0x1653), Byte(0x160c), Byte(0x1051));
+		A64Mon_Say("battery charger: %s; current %d mA, USB input limit %d mA (in force %d mA), APSD 0x%x, float "
+			"0x%x", ChargeWhy, Byte(KFcc) * 25, Byte(KIcl) * 25, Byte(0x1607) * 25, Byte(KApsd), Byte(0x1070));
 		}
 	}
 
@@ -163,13 +215,13 @@ static TA64DevState BatteryStatus(TDes8& aDetail)
 	TInt r = A64BatteryRead(a);
 	if (r != KErrNone)
 		{
-		A64Device_Format(aDetail, "unavailable (%d); read only", r);
+		A64Device_Format(aDetail, "unavailable (%d)", r);
 		return r == KErrNotReady ? EA64DevOff : EA64DevError;
 		}
 	A64Device_Format(aDetail, "%s; valid=0x%x; ", Map ? Map->iName : "no gauge", a[1]);
 	if (a[1] & 2) A64Device_Format(aDetail, "%u%%; ", a[3]);
 	if (a[1] & 4) A64Device_Format(aDetail, "%u uV; ", a[4]);
-	A64Device_Format(aDetail, "read only");
+	A64Device_Format(aDetail, "%s", ChargeWhy);
 	return EA64DevPartial;
 	}
 A64_DEVICE("battery", "Battery and charger (bq27xxx, PMI8998)", "fajita_battery", BatteryStatus);

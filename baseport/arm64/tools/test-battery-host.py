@@ -72,7 +72,7 @@ puts("PASS: battery actual-source identity, readiness, shadows/retry bounds, end
 }
 
 FAJITA = {
-    'include/kernel/kern_priv.h': FILES['include/kernel/kern_priv.h'].replace('typedef bool TBool;', 'typedef bool TBool;typedef short TInt16;typedef unsigned short TUint16;typedef unsigned TUint;').replace('KErrNotReady=-18,', 'KErrNotReady=-18,KErrAccessDenied=-21,KErrNotFound=-1,').replace('namespace Kern {', 'namespace Kern { inline void NanoWait(unsigned){}'),
+    'include/kernel/kern_priv.h': FILES['include/kernel/kern_priv.h'].replace('typedef bool TBool;', 'typedef bool TBool;typedef short TInt16;typedef unsigned short TUint16;typedef unsigned TUint;').replace('KErrNotReady=-18,', 'KErrNotReady=-18,KErrAccessDenied=-21,KErrNotFound=-1,').replace('namespace Kern {', 'namespace Kern { inline void NanoWait(unsigned){} inline void Printf(const char*,...){}'),
     'include/a64_device.h': FILES['include/a64_device.h'],
     'include/a64_dbgmon.h': FILES['include/a64_dbgmon.h'],
     'test.cpp': r'''
@@ -83,9 +83,10 @@ FAJITA = {
 #include <cstdio>
 static std::map<unsigned,int> pmi;                 // SID 2 registers
 static std::map<unsigned,int> words;               // gauge commands
-static int devtype, opened, writes, badaddr;
+static int devtype, opened, writes, badaddr, spmiw;
 int Spmi_Version(){return 0x50000000;}
 int Spmi_Read(unsigned sid,unsigned addr){assert(sid==2);return pmi.count(addr)?pmi[addr]:-1;}
+int Spmi_Write(unsigned sid,unsigned addr,unsigned v){assert(sid==2&&(addr==0x1061||addr==0x1370)&&v<=60);pmi[addr]=v;++spmiw;return 0;}  // the only two writes
 int I2c_Open(TInt e,unsigned long se,TInt khz){assert(e==1&&se==0xa88000&&khz==100);++opened;return 3;}
 int I2c_Xfer(TInt e,unsigned addr,const unsigned char* w,int wn,unsigned char* r,int rn){
   assert(e==1); if(addr!=0x55){++badaddr;return -1;}
@@ -94,7 +95,7 @@ int I2c_Xfer(TInt e,unsigned addr,const unsigned char* w,int wn,unsigned char* r
 void A64Device_Format(TDes8& d,const char* f,...){char b[256];va_list a;va_start(a,f);vsnprintf(b,sizeof(b),f,a);va_end(a);d.text+=b;}
 void A64Mon_Say(const char*,...){}
 #include "fajita_battery.cpp"
-static void reset(int type){Map=0;DeviceType=-1;Opened=-18;devtype=type;opened=writes=badaddr=0;pmi.clear();words.clear();
+static void reset(int type){Map=0;DeviceType=-1;Opened=-18;devtype=type;opened=writes=badaddr=spmiw=0;pmi.clear();words.clear();
   unsigned ra[]={0x104,0x105,0x1310,0x160b,0x1006,0x1007};int rv[]={0x51,0x15,0x10,0x11,2,0};for(int i=0;i<6;++i)pmi[ra[i]]=rv[i];}
 int main(){unsigned a[8];
 reset(0x0541);words[0x08]=4012;words[0x2c]=73;assert(A64BatteryRead(a)==0&&a[0]==1&&a[1]==63&&a[2]==1&&a[3]==73&&a[4]==4012000&&a[5]==1&&a[6]==1&&a[7]==2);
@@ -109,8 +110,25 @@ reset(0x0541);words[0x08]=4000;words[0x2c]=50;pmi[0x160b]=0;A64BatteryRead(a);as
 reset(0x0541);assert(Word(0x00)==KErrAccessDenied||Map==0);A64BatteryRead(a);assert(Word(0x00)==KErrAccessDenied&&Word(0x3c)==KErrAccessDenied);
 reset(0x0541);words[0x08]=4000;words[0x2c]=50;TDes8 out;assert(A64Battery_Hal(&out)==0&&out.data.size()==32&&out.data[12]==50);
 TDes8 d;assert(BatteryStatus(d)==EA64DevPartial&&d.text.find("bq27541")!=std::string::npos);
+// the charger: the policy, the input limit, then ChargerTick's writes
+assert(!ChargeAllowed(false,250,true)&&!ChargeAllowed(false,250,false));
+assert(ChargeAllowed(true,20,false)&&!ChargeAllowed(true,19,false)&&ChargeAllowed(true,430,false)&&!ChargeAllowed(true,431,false));
+assert(ChargeAllowed(true,5,true)&&!ChargeAllowed(true,0,true)&&ChargeAllowed(true,449,true)&&!ChargeAllowed(true,450,true));
+assert(IclFor(0x01)==20&&IclFor(0x04)==60&&IclFor(0x08)==60&&IclFor(0x10)==20&&IclFor(-1)==20&&KFccOn==0x28);
+reset(0x0541);words[0x06]=2731+275;words[0x08]=4100;words[0x2c]=92;pmi[0x1061]=0;pmi[0x1307]=1;pmi[0x1308]=4;pmi[0x1370]=0x14;
+ChargerTick();assert(pmi[0x1061]==0x28&&pmi[0x1370]==60&&spmiw==2);     // ABL's 0 mA -> 1 A; CDP -> 1.5 A
+ChargerTick();assert(spmiw==2);                                            // nothing changed: nothing written
+words[0x06]=2731+450;ChargerTick();assert(pmi[0x1061]==0);                // 45 C: off
+words[0x06]=2731+440;ChargerTick();assert(pmi[0x1061]==0);                // 44 C: stays off (hysteresis)
+words[0x06]=2731+430;ChargerTick();assert(pmi[0x1061]==0x28);             // 43 C: on again
+words[0x06]=2731;ChargerTick();assert(pmi[0x1061]==0);                    // 0 C: off
+words[0x06]=2731+275;words.erase(0x08);ChargerTick();assert(pmi[0x1061]==0);   // no voltage reading: off
+reset(0x1234);pmi[0x1061]=0x28;pmi[0x1307]=1;pmi[0x1308]=1;pmi[0x1370]=60;ChargerTick();assert(pmi[0x1061]==0&&pmi[0x1370]==20);   // unknown gauge: off; SDP: 500 mA
+reset(0x0541);words[0x06]=3006;words[0x08]=4100;pmi[0x105]=0x1b;pmi[0x1061]=0;ChargerTick();assert(spmiw==0);   // not a PMI8998: nothing written
+reset(0x0541);words[0x06]=3006;words[0x08]=4100;pmi[0x1061]=0x28;pmi[0x1310]=0;pmi[0x1307]=1;pmi[0x1308]=4;pmi[0x1370]=0x14;ChargerTick();assert(spmiw==0);   // no USB: the limit is left
+reset(0x0541);words[0x06]=3006;words[0x08]=4100;pmi[0x1061]=0x28;pmi[0x1307]=0;pmi[0x1308]=4;pmi[0x1370]=0x14;ChargerTick();assert(spmiw==0);   // APSD not done: the limit is left
 assert(badaddr==0);
-puts("PASS: fajita battery: both gauge maps, DEVICE_TYPE once, the command allow-list, ranges, PMI8998 identity, charge states, wire format");}
+puts("PASS: fajita battery: both gauge maps, DEVICE_TYPE once, the command allow-list, ranges, PMI8998 identity, charge states, wire format, the charger policy and its two writes");}
 ''',
 }
 

@@ -378,6 +378,8 @@ __attribute__((weak)) void A64StartSerialKeyboard() {}
 __attribute__((weak)) void A64StartDebugSerial() {}
 // a64_keys.cpp on the Pixel: power and volume keys
 __attribute__((weak)) void A64StartKeys() {}
+// the board's charger policy (fajita_charger.cpp): after A64StartKeys, which brings SPMI up
+__attribute__((weak)) void A64StartCharger() {}
 // a64_touch.cpp on the Pixel: the touchscreen
 __attribute__((weak)) void A64StartTouch() {}
 // a64_reboot.cpp on the Pixel: the AUTOFASTBOOT timer of debug builds
@@ -417,6 +419,7 @@ extern "C" TInt A64ExtensionEntry(TInt aReason)
 	A64StartDebugSerial();
 	A64StartPipe();
 	A64StartKeys();
+	A64StartCharger();
 	A64StartTouch();
 	A64StartReboot();
 	A64StartUsbConsole();

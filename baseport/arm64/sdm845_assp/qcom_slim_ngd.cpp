@@ -14,6 +14,7 @@
 #include <kernel/kern_priv.h>
 #include "board.h"
 #include "a64_device.h"
+#include "a64_mutex.h"
 #include "qcom_rpmh.h"
 #include "qcom_slim_ngd.h"
 
@@ -27,6 +28,9 @@ const TUint32 KIntErrors = KIntNack | KIntBufConte | KIntTxInval | KIntDevErr;
 const TUint8 KMtCore = 0, KMtDestUser = 2, KMtSrcUser = 6, KLaMgr = 0xff;
 const TUint8 KMcMasterCap = 0x0, KMcReportSat = 0x1, KMcAddrQuery = 0xd, KMcAddrReply = 0xe, KMcAck = 0x25,
 	KMcReqValue = 0x60, KMcReplyValue = 0x64, KMcChangeValue = 0x68;
+// the satellite's channel messages (OP12d; Linux qcom-ngd-ctrl.c / OnePlus slim-msm-ngd.c facts)
+const TUint8 KMcDefActChan = 0x21, KMcChanCtrl = 0x23, KMcReconfigNow = 0x24, KMcConnectSrc = 0x2c,
+	KMcConnectSink = 0x2d, KMcDisconnect = 0x2e;
 // the WCD9340's enumeration addresses (DTB tavil_codec elemental-addr / qcom,cdc-slim-ifd-elemental-addr)
 static const TUint8 KEa[2][6] = { { 0x00, 0x01, 0x50, 0x02, 0x17, 0x02 }, { 0x00, 0x00, 0x50, 0x02, 0x17, 0x02 } };
 
@@ -39,6 +43,9 @@ static TUint16 ChipMinor, ChipMajor;
 static TUint32 RxSeen, LastStat;
 static TDynamicDfcQue* Queue;
 static volatile TBool Running;
+static DMutex* Lock;											// one transaction on the NGD at a time
+static NFastMutex LockInit;
+static TUint8 DefActClient = 0x0f;								// DEF_ACT_CHAN's client byte (0xcf if refused)
 
 static volatile TUint32& Reg(TUint32 aOff) { return *(volatile TUint32*)A64_Io(KSlim + NgdOff + aOff); }
 static void SleepMs(TInt aMs) { NKern::Sleep(Max(1, NKern::TimerTicks(aMs))); }
@@ -147,7 +154,34 @@ static TUint16 Ec(TUint aOffset, TInt aLen)
 	return (TUint16)(KCode[Max(1, Min(aLen, 16)) - 1] | 1 << 3 | (aOffset & 0xfff) << 4);
 	}
 
+static TInt ValueRead(TInt aDev, TUint aOffset, TUint8* aOut, TInt aLen);
+static TInt ValueWrite(TInt aDev, TUint aOffset, const TUint8* aData, TInt aLen);
+static void Take()
+	{
+	A64Mutex_Init(Lock, LockInit, _L("SlimNgd"), KMutexOrdGeneral3);
+	NKern::ThreadEnterCS();
+	Kern::MutexWait(*Lock);
+	}
+static void Give()
+	{
+	Kern::MutexSignal(*Lock);
+	NKern::ThreadLeaveCS();
+	}
 TInt Slim_ValueRead(TInt aDev, TUint aOffset, TUint8* aOut, TInt aLen)
+	{
+	Take();
+	TInt r = ValueRead(aDev, aOffset, aOut, aLen);
+	Give();
+	return r;
+	}
+TInt Slim_ValueWrite(TInt aDev, TUint aOffset, const TUint8* aData, TInt aLen)
+	{
+	Take();
+	TInt r = ValueWrite(aDev, aOffset, aData, aLen);
+	Give();
+	return r;
+	}
+static TInt ValueRead(TInt aDev, TUint aOffset, TUint8* aOut, TInt aLen)
 	{
 	if (aDev < 0 || aDev > 1 || La[aDev] == 0xff || aLen < 1 || aLen > 16)
 		return KErrNotReady;
@@ -162,7 +196,7 @@ TInt Slim_ValueRead(TInt aDev, TUint aOffset, TUint8* aOut, TInt aLen)
 	return KErrNone;
 	}
 
-TInt Slim_ValueWrite(TInt aDev, TUint aOffset, const TUint8* aData, TInt aLen)
+static TInt ValueWrite(TInt aDev, TUint aOffset, const TUint8* aData, TInt aLen)
 	{
 	if (aDev < 0 || aDev > 1 || La[aDev] == 0xff || aLen < 1 || aLen > 16)
 		return KErrNotReady;
@@ -180,21 +214,105 @@ static TInt SetPage(TUint16 aReg)
 	TUint8 page = (TUint8)(aReg >> 8);
 	if (page == Page)
 		return KErrNone;
-	TInt r = Slim_ValueWrite(0, 0x800, &page, 1);
+	TInt r = ValueWrite(0, 0x800, &page, 1);
 	Page = r == KErrNone ? page : 0xff;
 	return r;
 	}
 
 TInt Wcd_Read(TUint16 aReg, TUint8& aValue)
 	{
+	Take();
 	TInt r = SetPage(aReg);
-	return r != KErrNone ? r : Slim_ValueRead(0, 0x800 + (aReg & 0xff), &aValue, 1);
+	if (r == KErrNone)
+		r = ValueRead(0, 0x800 + (aReg & 0xff), &aValue, 1);
+	Give();
+	return r;
 	}
 
 TInt Wcd_Write(TUint16 aReg, TUint8 aValue)
 	{
+	Take();
 	TInt r = SetPage(aReg);
-	return r != KErrNone ? r : Slim_ValueWrite(0, 0x800 + (aReg & 0xff), &aValue, 1);
+	if (r == KErrNone)
+		r = ValueWrite(0, 0x800 + (aReg & 0xff), &aValue, 1);
+	Give();
+	return r;
+	}
+
+// the interface device's registers (port setup): page 0 of its 0x400 window at 0x800 (Linux wcd934x ifc regmap)
+TInt Wcd_IfWrite(TUint16 aReg, TUint8 aValue)
+	{
+	if (aReg >= 0x400)
+		return KErrArgument;
+	Take();
+	TUint8 zero = 0;
+	TInt r = ValueWrite(1, 0x800, &zero, 1);
+	if (r == KErrNone)
+		r = ValueWrite(1, 0x800 + aReg, &aValue, 1);
+	Give();
+	return r;
+	}
+
+// one user message to the manager, answered by GENERIC_ACK (byte 3 the transaction, byte 4 bit 0x20 = done)
+static TInt UserMsg(TUint8 aMc, TUint8* aPayload, TInt aLen, TInt aTidAt)
+	{
+	aPayload[aTidAt] = ++Tid;
+	TInt r = Send(KMtDestUser, aMc, KLaMgr, aPayload, aLen);
+	if (r != KErrNone)
+		return r;
+	TUint8 rx[40];
+	if ((r = Expect(KMtSrcUser, KMcAck, aPayload[aTidAt], rx, 500)) < 0)
+		return r;
+	if (!(rx[4] & 0x20))
+		{
+		Kern::Printf("[slim] mc %x refused: %02x", aMc, rx[4]);
+		return KErrNotSupported;
+		}
+	return KErrNone;
+	}
+
+// a data channel between the codec's port aPort and the ADSP: connected (the codec's port a sink for playback, a
+// source for capture), defined and activated (48 kHz isochronous, 16-bit: 0x24 0x20 0x83), reconfigured; or removed
+TInt Slim_Channel(TBool aOn, TUint8 aPort, TUint8 aCh, TBool aSink)
+	{
+	if (!Slim_Ready())
+		return KErrNotReady;
+	Take();
+	TInt r;
+	TUint8 p[8];
+	if (aOn)
+		{
+		p[0] = La[0], p[1] = aPort, p[2] = aCh;
+		r = UserMsg(aSink ? KMcConnectSink : KMcConnectSrc, p, 4, 3);
+		if (r == KErrNone)
+			{
+			p[0] = DefActClient, p[1] = 0x24, p[2] = 0x20, p[3] = 0x83, p[5] = aCh;
+			r = UserMsg(KMcDefActChan, p, 6, 4);
+			if (r == KErrNotSupported && DefActClient != La[0])
+				{
+				DefActClient = La[0];							// upstream Linux's form: the whole address
+				p[0] = DefActClient, p[1] = 0x24, p[2] = 0x20, p[3] = 0x83, p[5] = aCh;
+				r = UserMsg(KMcDefActChan, p, 6, 4);
+				}
+			}
+		}
+	else
+		{
+		p[0] = (TUint8)(2 << 6 | (La[0] & 0x1f)), p[2] = aCh;	// CHAN_CTRL remove
+		r = UserMsg(KMcChanCtrl, p, 3, 1);
+		p[0] = La[0], p[1] = aPort;
+		TInt d = UserMsg(KMcDisconnect, p, 3, 2);
+		if (r == KErrNone)
+			r = d;
+		}
+	if (r == KErrNone)
+		{
+		p[1] = La[0];
+		r = UserMsg(KMcReconfigNow, p, 2, 0);
+		}
+	Give();
+	Kern::Printf("[slim] channel %d (port %d %s) %s -> %d", aCh, aPort, aSink ? "sink" : "source", aOn ? "on" : "off", r);
+	return r;
 	}
 
 static TInt Run()

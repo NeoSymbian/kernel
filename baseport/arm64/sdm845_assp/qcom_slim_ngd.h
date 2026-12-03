@@ -10,4 +10,6 @@ TInt Slim_ValueRead(TInt aDev, TUint aOffset, TUint8* aOut, TInt aLen);
 TInt Slim_ValueWrite(TInt aDev, TUint aOffset, const TUint8* aData, TInt aLen);
 TInt Wcd_Read(TUint16 aReg, TUint8& aValue);			// the WCD9340's 16-bit registers (paged through 0x800)
 TInt Wcd_Write(TUint16 aReg, TUint8 aValue);
+TInt Wcd_IfWrite(TUint16 aReg, TUint8 aValue);			// the interface device (port registers, page 0)
+TInt Slim_Channel(TBool aOn, TUint8 aPort, TUint8 aCh, TBool aSink);	// a 48 kHz 16-bit data channel (OP12d)
 #endif

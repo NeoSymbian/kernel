@@ -31,6 +31,7 @@
 #include "qcom_glink.h"
 #include "qcom_adsp.h"
 #include "qcom_telhal.h"
+#include "qcom_slim_ngd.h"
 #include "qcom_rpmh.h"
 #include "qcom_ipa.h"
 
@@ -186,6 +187,19 @@ void A64Tel_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	else if (Eq(aArg[0], "audio"))
 		{
 		TInt r = KErrNone;
+		if (aArgc >= 2 && Eq(aArg[1], "slim"))				// the SLIMbus satellite and the codec (OP12c)
+			{
+			if (aArgc >= 3 && Eq(aArg[2], "start"))
+				A64Mon_Say("slim start -> %d", Slim_Start());
+			else if (aArgc >= 4 && Eq(aArg[2], "rd"))
+				{
+				TUint8 v = 0;
+				TInt e = Wcd_Read((TUint16)aNum[3], v);
+				A64Mon_Say("wcd %04x = %02x (%d)", (TInt)aNum[3], v, e);
+				}
+			Slim_Report(A64Mon_Say);
+			return;
+			}
 		if (aArgc >= 2 && Eq(aArg[1], "probe"))
 			r = A64Audio_Control(0, 0);
 		else if (aArgc >= 2 && Eq(aArg[1], "start"))

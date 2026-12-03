@@ -25,7 +25,7 @@
 //                      buffer): a file of modem_a's FAT16, read-only, for MODEMD's TFTP reads (the modem's WLAN
 //                      domain loads IMAGE/WLANMDSP.MBN, docs hardware/wifi.md W0). len 0 -> its size; else the bytes read
 //   0x4e1c WlanMsa     a1 = SIo { op 1 assign, 0 release; phys; size; secure }: a region of the Wi-Fi firmware's MSA
-//                      carve-out (DTB wlan-msa 0x94d00000 + 1 MB) handed from HLOS to MSS_MSA + WLAN (+ WLAN_CE unless
+//                      carve-out (the 6T's wlan_fw 0x8df00000 + 1 MB; op 2 -> its address >> 12) handed from HLOS to MSS_MSA + WLAN (+ WLAN_CE unless
 //                      secure) and back, as Linux ath10k_qmi_map_msa_permission (docs hardware/wifi.md W1)
 //   0x4e1d WlanStart   after WLAN cfg + mission mode: the copy engines, HTC and WMI up to READY on the driver's own
 //                      thread (qcom_wcn3990.cpp, docs hardware/wifi.md W2); KErrInUse while it runs
@@ -59,10 +59,6 @@
 #include "qcom_adsp.h"
 #include "qcom_telhal.h"
 #include "qcom_wcn3990.h"
-
-// shortcut: no qcom_wcn3990.cpp on the 6T until OP11 (Wi-Fi); these stand in for it (WlanStart -> not supported)
-__attribute__((weak)) TInt Wcn3990_Start() { return KErrNotSupported; }
-__attribute__((weak)) void Wcn3990_ModemDown() {}
 
 // the board's codecs (bonito a64_audio.cpp); a board without call audio has none
 __attribute__((weak)) TInt A64Haptic_Control(TInt, TInt) { return KErrNotSupported; }
@@ -368,6 +364,8 @@ static struct { TUint32 iPhys, iSize; TUint64 iOwners; } Msa[2];
 
 static TInt WlanMsa(const SIo& aIo)
 	{
+	if (aIo.iA == 2)											// where: the user side's WLFW MSA_INFO needs it
+		return KWlanMsaPhys >> 12;
 	TUint32 phys = aIo.iB, size = aIo.iLen;
 	if (aIo.iA > 1 || !size || (phys | size) & 0xfff || phys < KWlanMsaPhys || size > KWlanMsaSize ||
 		phys - KWlanMsaPhys > KWlanMsaSize - size)

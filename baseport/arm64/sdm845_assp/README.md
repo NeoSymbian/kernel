@@ -15,3 +15,6 @@ OP10 (the modem, 2026-12-03) copied the telephony drivers: `qcom_smem`, `qcom_sm
 `qcom_wcn3990.h`). What differs from `sdm670_assp`: the 6T's carve-outs (mpss, mba, adsp, ipa-fw, WLAN MSA), the ADSP
 doorbell bits 8/10, SDM845's LLCC slice table, no SMEM 134 board record, no Wi-Fi supplies or driver (OP11), and the
 partitions read by GPT name on any UFS LUN (`ufshcd.cpp` `Ufs_FindPart`/`Ufs_ReadPart`, read only).
+
+OP11 (Wi-Fi) copied `qcom_wcn3990.cpp` unchanged (the same block, IRQs and SMMU stream); the 6T's PM8998 Wi-Fi rails are
+voted in `qcom_mss.cpp`, and telhal's WlanMsa op 2 tells WIFID the MSA carve-out's address.

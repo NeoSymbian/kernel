@@ -313,7 +313,13 @@ static TInt Boot()
 	Arc_Vote("cx.lvl", 0xffff);
 	Arc_Vote("mss.lvl", 0xffff);
 	Rpmh_Set("xo.lvl", 0, 3);								// the "xo" proxy clock (Linux clk-rpmh bi_tcxo, on = 3)
-	// shortcut: the WCN3990's supplies (PM8998 rails on the 6T) are voted by OP11, not here as on the Pixel
+	// the WCN3990's supplies and reference clock, which the modem's WLAN domain needs before it announces its firmware
+	// service (docs hardware/wifi.md W0b); the 6T's DTB qcom,icnss@18800000: PM8998 rails (RPMh "a")
+	Vrm_Vote("ldoa5", 800);									// vdd-0.8-cx-mx
+	Vrm_Vote("ldoa7", 1800);								// vdd-1.8-xo
+	Vrm_Vote("ldoa17", 1304);								// vdd-1.3-rfa
+	Vrm_Vote("ldoa25", 3300);								// vdd-3.3-ch0 (DTB 3000..3312 mV)
+	Rpmh_Set("rfclka2", 4, 1);								// cxo_ref_clk_pin = RF_CLK2 (as on the Pixel)
 	ClocksOn(KProxyClks, sizeof(KProxyClks) / sizeof(SClk));
 	ClocksOn(KResetClks, sizeof(KResetClks) / sizeof(SClk));
 	AltReset();

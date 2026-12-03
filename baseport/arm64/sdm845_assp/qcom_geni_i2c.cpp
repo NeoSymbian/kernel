@@ -29,11 +29,12 @@ const TUint32 KMIrqFifo = KMDone | KMErr | (0x3fu << 9) | (1u << 26) | (1u << 27
 const TInt KSpin = 2000000;								// ~a few ms at most; a byte at 100 kHz is ~90 us
 
 struct SEngine { TLinAddr iSe; TUint32 iTxDepth; };
-static SEngine Engines[2];
+static SEngine Engines[3];
 // The two serial-engine apertures mapped by the SDM670 board, not arbitrary mapped MMIO.
 // SDM845 / the 6T (docs fajita.md OP4): engine 0 = the touchscreen on SE12 (QUP wrapper 1 SE4, 0xa90000); engine 1 =
-// SE10 0xa88000, the bq27xxx fuel gauge's bus (OP9)
-static const TUint32 EngineBase[2] = { 0x00a90000, 0x00a88000 };
+// SE10 0xa88000, the bq27xxx fuel gauge's bus (OP9); engine 2 = QUP wrapper 0 SE4 0x890000, the TFA9894 speaker amp
+// (OP12e)
+static const TUint32 EngineBase[3] = { 0x00a90000, 0x00a88000, 0x00890000 };
 static NFastMutex Lock;										// touch's thread and the audio thread take turns
 static TLinAddr Se;											// the engine of the call in progress (under Lock)
 static TUint32 TxDepth;
@@ -88,7 +89,7 @@ static int Open(TInt aEngine, unsigned long aSe, TInt aKhz)
 
 int I2c_Open(TInt aEngine, unsigned long aSe, TInt aKhz)
 	{
-	if (aEngine < 0 || aEngine > 1 || aSe != EngineBase[aEngine] ||
+	if (aEngine < 0 || aEngine > 2 || aSe != EngineBase[aEngine] ||
 		(aKhz != 100 && aKhz != 400) || !A64_Io(aSe))
 		return KErrArgument;
 	NKern::FMWait(&Lock);
@@ -159,7 +160,7 @@ static int Xfer(TInt aEngine, unsigned aAddr, const unsigned char* aW, int aWn, 
 
 int I2c_Xfer(TInt aEngine, unsigned aAddr, const unsigned char* aW, int aWn, unsigned char* aR, int aRn)
 	{
-	if (aEngine < 0 || aEngine > 1 || aAddr > 0x7f || aWn < 0 || aRn < 0 ||
+	if (aEngine < 0 || aEngine > 2 || aAddr > 0x7f || aWn < 0 || aRn < 0 ||
 		(!aWn && !aRn) || (aWn && !aW) || (aRn && !aR))
 		return KErrArgument;
 	NKern::FMWait(&Lock);

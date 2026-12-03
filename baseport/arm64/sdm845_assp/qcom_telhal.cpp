@@ -38,6 +38,8 @@
 //                      3 complete {b = ticket, buf = adsp_gen} after the DSP is done; 4 copy out {b = offset, len,
 //                      buf}. Up to 16 ranges are published at once; copies refuse a published range (KErrInUse).
 //                      0x4e27 Haptic SIo{a = ms 0..2000, b = amplitude 0..127}; zero stops, a timer bounds each pulse.
+//   0x4e29 SlimStart   the audio SLIMbus satellite and the WCD9340 (qcom_slim_ngd.cpp, OP12c), once HWHUB had the ADSP
+//                      power the bus; asynchronous (the monitor's "audio slim" shows it)
 //   0x4e28 QrtrTrySend  as 0x4e0f QrtrSend, one attempt and no waiting: KErrNotReady (no fitting modem intent, one is
 //                      asked for) or KErrOverflow (FIFO full) leave the packet with the caller (HWHUB's TFTP window)
 // The receive paths are polled by the daemon; messages wait in a 64 KB ring per channel filled by the GLINK thread.
@@ -59,6 +61,7 @@
 #include "qcom_adsp.h"
 #include "qcom_telhal.h"
 #include "qcom_wcn3990.h"
+#include "qcom_slim_ngd.h"
 
 // the board's codecs (bonito a64_audio.cpp); a board without call audio has none
 __attribute__((weak)) TInt A64Haptic_Control(TInt, TInt) { return KErrNotSupported; }
@@ -66,7 +69,7 @@ __attribute__((weak)) TInt A64Audio_Control(TInt, TInt) { return KErrNotSupporte
 
 enum { EBoot = 0x4e0d, EState, EQrtrSend, EQrtrRecv, EPartRead, ERmtfsMem, EIpaStart, EAdspLoad, EAdspState, EChanSend,
 	EChanRecv, EAudio, EFwRead = 0x4e1b, EWlanMsa, EWlanStart, EPrng = 0x4e23, ERprocStop, ERprocState, EAudioMem,
-	EHaptic, EQrtrTrySend };
+	EHaptic, EQrtrTrySend, ESlimStart };
 struct SIo { TUint32 iA, iB, iLen, iBuf; };
 const TInt KMaxMsg = 0x2000, KChunk = 0x10000;
 // The 6T's tree allocates rmtfs at run time (qcom,sharedmem-uio, no address): the Pixel's address is free DDR there
@@ -813,6 +816,8 @@ TInt A64Tel_Hal(TInt aFunction, TAny* a1, TAny* a2)
 		return ChanIo(aFunction == EQrtrSend, 0, a1, (TInt)a2);
 	case EQrtrTrySend:
 		return ChanIo(ETrue, 0, a1, (TInt)a2, ETrue);
+	case ESlimStart:
+		return Slim_Start();
 	case EPartRead:
 	case ERmtfsMem:
 		{

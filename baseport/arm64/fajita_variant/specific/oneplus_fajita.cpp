@@ -78,6 +78,8 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x00793000, 0x00001000, 1 },		// PRNG, execution-environment view (qcom_telhal.cpp HAL Prng 0x4e23)
 	{ 0x01e04000, 0x0002c000, 1 },		// GSI, IPA's DMA engine (qcom_ipa.cpp; read only once IPA is clocked)
 	{ 0x01e40000, 0x00009000, 1 },		// IPA registers + its shared memory
+	{ 0x171c0000, 0x0002c000, 1 },		// the audio SLIMbus controller, its NGD at +0x1000 (qcom_slim_ngd.cpp, OP12c)
+	{ 0x03940000, 0x00001000, 1 },		// TLMM north: gpio64 (the WCD9340's reset)
 	{ 0x18832000, 0x00001000, 1 },		// WCN3990: the shadow registers (source write-index doorbells, qcom_wcn3990.cpp)
 	{ 0x18a40000, 0x0000d000, 1 },		// WCN3990: copy engines 0-11 + the CE wrapper (rri address)
 	{ 0x9f7e0000, 0x00020000, 2 },		// the log ring (a64_dbgmon.cpp lastlog): the tail of cont_splash (survives a

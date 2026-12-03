@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// qcom_slim_ngd.h -- the SDM845 audio SLIMbus satellite (qcom_slim_ngd.cpp, docs fajita.md OP12c)
+#ifndef QCOM_SLIM_NGD_H
+#define QCOM_SLIM_NGD_H
+TInt Slim_Start();										// asynchronous, after the ADSP powered the bus (HAL SlimStart)
+TBool Slim_Ready();										// the codec's devices have logical addresses
+void Slim_Report(void (*aSay)(const char*, ...));		// the monitor's "audio slim"
+// value elements of the codec's PGD (aDev 0) or IFD (1): up to 16 bytes, thread context, polled
+TInt Slim_ValueRead(TInt aDev, TUint aOffset, TUint8* aOut, TInt aLen);
+TInt Slim_ValueWrite(TInt aDev, TUint aOffset, const TUint8* aData, TInt aLen);
+TInt Wcd_Read(TUint16 aReg, TUint8& aValue);			// the WCD9340's 16-bit registers (paged through 0x800)
+TInt Wcd_Write(TUint16 aReg, TUint8 aValue);
+#endif

@@ -448,7 +448,7 @@ static DMutex* AudioLock;
 // The ADSP reads the region by DMA through the apps SMMU on stream 0x1801 (DTB q6asm-dais iommus <&apps_smmu 0x1801
 // 0>). Unmapped, that stream faults (sCR0.USFCFG = 1) and the ringtone's first ASM write froze the whole phone
 // (2026-11-14, lastlog: "apr: AsmRun ok", then nothing); mapped like IPA's and WLAN's streams.
-const TUint32 KAudioStream = 0x1801;
+const TUint32 KAudioStream = 0x1821;							// the 6T DTB qcom,msm-audio-ion iommus (the Pixel: 0x1801)
 static NFastMutex AudioInit;
 static TInt AudioMem(SIo& aIo)
 	{

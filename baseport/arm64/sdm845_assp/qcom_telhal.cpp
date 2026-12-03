@@ -386,6 +386,19 @@ static TInt WlanMsa(const SIo& aIo)
 				slot = i;
 		if (slot < 0)
 			return KErrOverflow;
+		// zeroed while still ours, as Linux hands over fresh DMA memory: RAM survives our warm resets, and after a crash
+		// the firmware found its last boot's half-written state here (OP12d, 2026-12-03: crash-dump mode at every
+		// Wi-Fi start until the next cold boot)
+		DPlatChunkHw* c = NULL;
+		NKern::ThreadEnterCS();
+		TInt z = DPlatChunkHw::New(c, phys, size, EMapAttrSupRw | EMapAttrBufferedNC);
+		if (z == KErrNone)
+			{
+			memclr((TAny*)c->LinearAddress(), size);
+			c->Close(NULL);
+			}
+		NKern::ThreadLeaveCS();
+		Kern::Printf("[wifi] MSA %08x + %x zeroed -> %d", phys, size, z);
 		SScmVmPerm dst[3] = { { KScmVmidMssMsa, KScmPermRw }, { KVmidWlan, KScmPermRw }, { KVmidWlanCe, KScmPermRw } };
 		TUint64 owners = 1ull << KScmVmidHlos;
 		TInt r = Scm_AssignMem(phys, size, owners, dst, aIo.iBuf ? 2 : 3);	// iBuf = secure: no WLAN_CE

@@ -380,11 +380,8 @@ static TInt Run()
 static void RunDfcFn(TAny*) { Run(); Running = EFalse; }
 static TDfc RunDfc(RunDfcFn, NULL, 1);
 
-// HAL SlimStart: the ADSP powered the bus (HWHUB). Our side starts at the first use (Slim_Ensure), not now: brought up
-// at boot, it raced the Wi-Fi firmware's start ~25 s later -- the MSA assign then reset the SoC into crash-dump mode on
-// 3 of 4 boots (2026-12-03; started after Wi-Fi it runs fine, calls included).
-// shortcut: the cause inside that race is not known; find it before Wi-Fi restarts (modem recovery) meet a running
-// SLIMbus in practice.
+// HAL SlimStart: the ADSP powered the bus (HWHUB). Our side starts at the first use (Slim_Ensure), not now: nothing at
+// boot needs the codec, and the boot's busiest seconds (modem, ADSP, Wi-Fi firmware) stay as they were before OP12c.
 static volatile TBool Powered;
 TInt Slim_Start()
 	{

@@ -178,7 +178,7 @@ static void MicOff()
 	U(0x0622, 0xc0, 0x00);
 	}
 
-static TInt Start()
+static TInt CodecOn()
 	{
 	Err = KErrNone;
 	if (!Slim_Ready())
@@ -187,12 +187,22 @@ static TInt Start()
 		{
 		BringUp();
 		BroughtUp = Err == KErrNone;
+		Kern::Printf("[audio] codec bring-up -> %d", Err);
 		}
 	ClockOn();
+	Kern::Printf("[audio] codec clocks -> %d", Err);
 	Routes();
+	Kern::Printf("[audio] codec routes -> %d", Err);
 	EarOn();
+	Kern::Printf("[audio] earpiece path -> %d", Err);
 	MicOn();
-	if (Err != KErrNone)
+	Kern::Printf("[audio] mic path -> %d", Err);
+	return Err;
+	}
+
+static TInt Start()
+	{
+	if (CodecOn() != KErrNone)
 		return Err;
 	// the ADSP's SLIMBUS_0 ports already run (AUDIOD starts them first): the codec's side of the channels
 	TInt r = Slim_Channel(ETrue, KRxPort, KRxCh, ETrue);
@@ -203,6 +213,7 @@ static TInt Start()
 	return r;
 	}
 
+static void CodecOff();
 static TInt Stop()
 	{
 	if (!Running)
@@ -211,11 +222,16 @@ static TInt Stop()
 	TInt r = Slim_Channel(EFalse, KTxPort, KTxCh, EFalse);
 	TInt r2 = Slim_Channel(EFalse, KRxPort, KRxCh, ETrue);
 	Err = KErrNone;
+	CodecOff();
+	Kern::Printf("[audio] 6T codec off -> %d %d %d", r, r2, Err);
+	return Err;
+	}
+
+static void CodecOff()
+	{
 	MicOff();
 	EarOff();
 	ClockOff();
-	Kern::Printf("[audio] 6T codec off -> %d %d %d", r, r2, Err);
-	return Err;
 	}
 
 // ops: 0 probe (2 = this board: the codec is on SLIMbus), 1 start(route), 2 stop, 3 route, 4 volume 0..10, 5 mute;
@@ -256,6 +272,14 @@ TInt A64Audio_Control(TInt aOp, TInt aArg)
 		Err = KErrNone;
 		if (Running)
 			U(0x0aa1, 0x10, Muted ? 0x10 : 0x00);
+		r = Err;
+		break;
+	case 20:												// debug (the monitor's "audio op"): the codec's paths only, no channels
+		r = CodecOn();
+		break;
+	case 21:
+		Err = KErrNone;
+		CodecOff();
 		r = Err;
 		break;
 	case 3:

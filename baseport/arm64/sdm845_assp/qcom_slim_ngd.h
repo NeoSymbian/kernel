@@ -2,7 +2,9 @@
 // qcom_slim_ngd.h -- the SDM845 audio SLIMbus satellite (qcom_slim_ngd.cpp, docs fajita.md OP12c)
 #ifndef QCOM_SLIM_NGD_H
 #define QCOM_SLIM_NGD_H
-TInt Slim_Start();										// asynchronous, after the ADSP powered the bus (HAL SlimStart)
+TInt Slim_Start();										// HAL SlimStart: the ADSP powered the bus (our side waits)
+TInt Slim_Ensure();										// our side up now (thread context), at the first audio use
+TInt Slim_StartNow();									// the monitor's: asynchronous, on its own thread
 TBool Slim_Ready();										// the codec's devices have logical addresses
 void Slim_Report(void (*aSay)(const char*, ...));		// the monitor's "audio slim"
 // value elements of the codec's PGD (aDev 0) or IFD (1): up to 16 bytes, thread context, polled

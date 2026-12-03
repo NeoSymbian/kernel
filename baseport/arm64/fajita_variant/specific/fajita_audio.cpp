@@ -181,8 +181,8 @@ static void MicOff()
 static TInt CodecOn()
 	{
 	Err = KErrNone;
-	if (!Slim_Ready())
-		return KErrNotReady;
+	if ((Err = Slim_Ensure()) != KErrNone)					// the codec's bus, the first time
+		return Err;
 	if (!BroughtUp)
 		{
 		BringUp();

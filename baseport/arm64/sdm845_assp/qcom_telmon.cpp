@@ -190,7 +190,7 @@ void A64Tel_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		if (aArgc >= 2 && Eq(aArg[1], "slim"))				// the SLIMbus satellite and the codec (OP12c)
 			{
 			if (aArgc >= 3 && Eq(aArg[2], "start"))
-				A64Mon_Say("slim start -> %d", Slim_Start());
+				A64Mon_Say("slim start -> %d", Slim_StartNow());
 			else if (aArgc >= 4 && Eq(aArg[2], "rd"))
 				{
 				TUint8 v = 0;

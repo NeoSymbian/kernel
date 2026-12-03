@@ -380,7 +380,37 @@ static TInt Run()
 static void RunDfcFn(TAny*) { Run(); Running = EFalse; }
 static TDfc RunDfc(RunDfcFn, NULL, 1);
 
+// HAL SlimStart: the ADSP powered the bus (HWHUB). Our side starts at the first use (Slim_Ensure), not now: brought up
+// at boot, it raced the Wi-Fi firmware's start ~25 s later -- the MSA assign then reset the SoC into crash-dump mode on
+// 3 of 4 boots (2026-12-03; started after Wi-Fi it runs fine, calls included).
+// shortcut: the cause inside that race is not known; find it before Wi-Fi restarts (modem recovery) meet a running
+// SLIMbus in practice.
+static volatile TBool Powered;
 TInt Slim_Start()
+	{
+	Powered = ETrue;
+	Kern::Printf("[slim] bus powered by the ADSP; our side starts at the first audio use");
+	return KErrNone;
+	}
+
+// our side up now, in the caller's thread (the first call or recording); KErrNotReady before the ADSP powered the bus
+TInt Slim_Ensure()
+	{
+	if (Step == 6 && !Running)
+		return KErrNone;
+	if (!Powered || Running)
+		return KErrNotReady;
+	Step = Error = 0;
+	La[0] = La[1] = 0xff;
+	Page = 0xff;
+	Running = ETrue;
+	TInt r = Run();
+	Running = EFalse;
+	return r;
+	}
+
+// the monitor's "audio slim start": the same, on its own thread
+TInt Slim_StartNow()
 	{
 	if (Running)
 		return KErrInUse;

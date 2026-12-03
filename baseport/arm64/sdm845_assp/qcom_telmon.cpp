@@ -190,7 +190,7 @@ void A64Tel_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		if (aArgc >= 2 && Eq(aArg[1], "slim"))				// the SLIMbus satellite and the codec (OP12c)
 			{
 			if (aArgc >= 3 && Eq(aArg[2], "start"))
-				A64Mon_Say("slim start -> %d", Slim_Start());
+				A64Mon_Say("slim start -> %d", Slim_StartNow());
 			else if (aArgc >= 4 && Eq(aArg[2], "rd"))
 				{
 				TUint8 v = 0;
@@ -208,6 +208,8 @@ void A64Tel_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 			r = A64Audio_Control(2, 0);
 		else if (aArgc >= 3 && Eq(aArg[1], "vol"))
 			r = A64Audio_Control(4, (TInt)aNum[2]);
+		else if (aArgc >= 4 && Eq(aArg[1], "op"))			// a raw A64Audio_Control (board debug ops)
+			r = A64Audio_Control((TInt)aNum[2], (TInt)aNum[3]);
 		else if (aArgc >= 2 && (Eq(aArg[1], "mute") || Eq(aArg[1], "unmute")))
 			r = A64Audio_Control(5, Eq(aArg[1], "mute"));
 		if (aArgc >= 2)

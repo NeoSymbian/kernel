@@ -400,7 +400,9 @@ static TInt WlanMsa(const SIo& aIo)
 		Kern::Printf("[wifi] MSA %08x + %x zeroed -> %d", phys, size, z);
 		SScmVmPerm dst[3] = { { KScmVmidMssMsa, KScmPermRw }, { KVmidWlan, KScmPermRw }, { KVmidWlanCe, KScmPermRw } };
 		TUint64 owners = 1ull << KScmVmidHlos;
+		Kern::Printf("[wifi] MSA %08x assign begin (%d owners)", phys, aIo.iBuf ? 2 : 3);	// crash hunt: last words
 		TInt r = Scm_AssignMem(phys, size, owners, dst, aIo.iBuf ? 2 : 3);	// iBuf = secure: no WLAN_CE
+		Kern::Printf("[wifi] MSA %08x assign end -> %d", phys, r);
 		if (r != KErrNone)
 			return r;
 		Msa[slot].iPhys = phys;

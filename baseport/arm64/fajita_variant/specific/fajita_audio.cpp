@@ -446,6 +446,20 @@ static void CodecOff()
 	CodecUp = EFalse;
 	}
 
+// Before every ADSP (re)start (qcom_adsp.cpp): the codec held in reset (gpio64 low) until the first call brings the
+// SLIMbus up again. It sits on an always-on 1.8 V rail, so it kept its last session across our warm resets: still
+// enumerated and clocked on the bus while a fresh ADSP took it over, and boots then reset the SoC into crash-dump
+// mode about 30 s in (2026-12-03/04, every image after the first session that had powered the codec up).
+void A64Board_AudioReset()
+	{
+	volatile TUint32& io = *(volatile TUint32*)A64_Io(0x03940004);
+	*(volatile TUint32*)A64_Io(0x03940000) = 0x200;				// gpio64 out, low: reset asserted
+	io = 0;
+	Slim_Forget();
+	BroughtUp = Running = EarRun = MicRun = SpkRun = CodecUp = EFalse;
+	Kern::Printf("[audio] WCD9340 held in reset for the ADSP's start");
+	}
+
 // ops: 0 probe (2 = this board: the codec is on SLIMbus), 1 start(route), 2 stop, 3 route, 4 volume 0..10, 5 mute;
 // 6 mic select, 7 amp faults, 8 jack: nothing to do here (0)
 TInt A64Audio_Control(TInt aOp, TInt aArg)

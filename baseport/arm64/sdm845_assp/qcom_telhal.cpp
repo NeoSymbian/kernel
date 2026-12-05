@@ -25,7 +25,7 @@
 //                      buffer): a file of modem_a's FAT16, read-only, for MODEMD's TFTP reads (the modem's WLAN
 //                      domain loads IMAGE/WLANMDSP.MBN, docs hardware/wifi.md W0). len 0 -> its size; else the bytes read
 //   0x4e1c WlanMsa     a1 = SIo { op 1 assign, 0 release; phys; size; secure }: a region of the Wi-Fi firmware's MSA
-//                      carve-out (the 6T's wlan_fw 0x8df00000 + 1 MB; op 2 -> its address >> 12) handed from HLOS to MSS_MSA + WLAN (+ WLAN_CE unless
+//                      (1 MB of RAM, allocated at the first op 2, which returns its address >> 12) handed from HLOS to MSS_MSA + WLAN (+ WLAN_CE unless
 //                      secure) and back, as Linux ath10k_qmi_map_msa_permission (docs hardware/wifi.md W1)
 //   0x4e1d WlanStart   after WLAN cfg + mission mode: the copy engines, HTC and WMI up to READY on the driver's own
 //                      thread (qcom_wcn3990.cpp, docs hardware/wifi.md W2); KErrInUse while it runs
@@ -361,17 +361,48 @@ static TInt FwRead(const SIo& aIo, const TAny* aUserPath)
 	return r == KErrNone ? (TInt)len : r;
 	}
 
-// the Wi-Fi firmware's MSA regions (ath10k qmi.c): at most two, inside the carve-out, each with its current owners
-const TUint32 KWlanMsaPhys = 0x8df00000, KWlanMsaSize = 0x100000, KVmidWlan = 0x18, KVmidWlanCe = 0x19;
+// the Wi-Fi firmware's MSA regions (ath10k qmi.c): at most two, inside the MSA, each with its current owners.
+// The MSA is 1 MB of ordinary RAM, allocated once, as the stock 6T kernel's icnss does (dmam_alloc_coherent; its DT's
+// wlan_fw_region@8df00000 is never used). Mainline's 0x8df00000 ends at the MPSS carve-out; with it, ~2 boots in 3
+// hit a fatal NoC security violation inside MPSS right after MSA_READY (6T 2026-12-03..05, docs fajita.md)
+const TUint32 KWlanMsaSize = 0x100000, KVmidWlan = 0x18, KVmidWlanCe = 0x19;
+static TPhysAddr MsaBase;
 static struct { TUint32 iPhys, iSize; TUint64 iOwners; } Msa[2];
+
+static TInt MsaAlloc()										// once, zeroed through a temporary uncached window
+	{
+	if (MsaBase)
+		return KErrNone;
+	NKern::ThreadEnterCS();
+	TPhysAddr phys = 0;
+	TInt r = Epoc::AllocPhysicalRam(KWlanMsaSize, phys, 20);	// 1 MB aligned
+	DPlatChunkHw* c = NULL;
+	if (r == KErrNone && (r = DPlatChunkHw::New(c, phys, KWlanMsaSize, EMapAttrSupRw | EMapAttrBufferedNC)) == KErrNone)
+		{
+		memclr((TAny*)c->LinearAddress(), KWlanMsaSize);
+		__e32_memory_barrier();
+		c->Close(NULL);
+		MsaBase = phys;
+		}
+	else if (r == KErrNone || phys)
+		Epoc::FreePhysicalRam(phys, KWlanMsaSize);
+	NKern::ThreadLeaveCS();
+	Kern::Printf("[wifi] MSA in RAM at %08x -> %d", (TUint32)MsaBase, r);
+	return r;
+	}
 
 static TInt WlanMsa(const SIo& aIo)
 	{
 	if (aIo.iA == 2)											// where: the user side's WLFW MSA_INFO needs it
-		return KWlanMsaPhys >> 12;
+		{
+		TInt r = MsaAlloc();
+		return r == KErrNone ? (TInt)(MsaBase >> 12) : r;
+		}
 	TUint32 phys = aIo.iB, size = aIo.iLen;
-	if (aIo.iA > 1 || !size || (phys | size) & 0xfff || phys < KWlanMsaPhys || size > KWlanMsaSize ||
-		phys - KWlanMsaPhys > KWlanMsaSize - size)
+	if (!MsaBase)
+		return KErrNotReady;
+	if (aIo.iA > 1 || !size || (phys | size) & 0xfff || phys < MsaBase || size > KWlanMsaSize ||
+		phys - MsaBase > KWlanMsaSize - size)
 		return KErrArgument;
 	TInt slot = -1;
 	for (TInt i = 0; i < 2; ++i)
@@ -386,18 +417,10 @@ static TInt WlanMsa(const SIo& aIo)
 				slot = i;
 		if (slot < 0)
 			return KErrOverflow;
-		// zeroed while still ours, as Linux hands over fresh DMA memory (RAM survives our warm resets). It did not cure
-		// the intermittent crash-dump reset inside this assign seen since 2026-12-03 (docs fajita.md OP12, open)
-		DPlatChunkHw* c = NULL;
-		NKern::ThreadEnterCS();
-		TInt z = DPlatChunkHw::New(c, phys, size, EMapAttrSupRw | EMapAttrBufferedNC);
-		if (z == KErrNone)
-			{
-			memclr((TAny*)c->LinearAddress(), size);
-			c->Close(NULL);
-			}
-		NKern::ThreadLeaveCS();
-		Kern::Printf("[wifi] MSA %08x + %x zeroed -> %d", phys, size, z);
+		// as Linux ath10k qmi.c: 20 ms between the MSA_INFO reply and the first assign (an SDM845 modem firmware's
+		// security violation). The 6T's own crash at this point was the MSA's place, not this (see MsaAlloc)
+		if (!Msa[0].iSize && !Msa[1].iSize)
+			NKern::Sleep(NKern::TimerTicks(20));
 		SScmVmPerm dst[3] = { { KScmVmidMssMsa, KScmPermRw }, { KVmidWlan, KScmPermRw }, { KVmidWlanCe, KScmPermRw } };
 		TUint64 owners = 1ull << KScmVmidHlos;
 		TInt r = Scm_AssignMem(phys, size, owners, dst, aIo.iBuf ? 2 : 3);	// iBuf = secure: no WLAN_CE

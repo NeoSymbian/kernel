@@ -128,6 +128,9 @@ static TDynamicDfcQue* Queue;
 static void UpDfcFn(TAny*) { Up(); __e32_memory_barrier(); UpBusy = EFalse; }
 static TDfc UpDfc(UpDfcFn, NULL, 1);
 
+// the board quiets its SLIMbus codec before a (re)started ADSP takes the bus (fajita_audio.cpp); none: nothing to do
+__attribute__((weak)) void A64Board_AudioReset() {}
+
 TInt Adsp_Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, TUint32 aLen)
 	{
 	TInt r;
@@ -138,6 +141,7 @@ TInt Adsp_Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, TU
 			return KErrInUse;									// a failed or running generation must be stopped before another load
 		Step = 1;
 		Error = 0;
+		A64Board_AudioReset();
 		if ((r = Qmp_Open()) != KErrNone)
 			return Fail(r, "qmp open");
 		r = Qmp_Send("{class: image, res: load_state, name: adsp, val: on}");

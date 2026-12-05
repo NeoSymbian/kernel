@@ -78,6 +78,11 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x00793000, 0x00001000, 1 },		// PRNG, execution-environment view (qcom_telhal.cpp HAL Prng 0x4e23)
 	{ 0x01e04000, 0x0002c000, 1 },		// GSI, IPA's DMA engine (qcom_ipa.cpp; read only once IPA is clocked)
 	{ 0x01e40000, 0x00009000, 1 },		// IPA registers + its shared memory
+	{ 0x00890000, 0x00004000, 1 },		// GENI SE4 of QUP wrapper 0: the TFA9894 speaker amp's I2C (fajita_audio.cpp, OP12e)
+	{ 0x00117000, 0x00001000, 1 },		// GCC: QUP wrapper 0 AHB branches, SE4 branch + RCG
+	{ 0x03d59000, 0x00002000, 1 },		// TLMM south: gpio89, gpio90 (qup4: the amp's I2C)
+	{ 0x0393a000, 0x00004000, 1 },		// TLMM north: gpio58-61 (quaternary MI2S: SCK, WS, SD0, SD1)
+	{ 0x03545000, 0x00001000, 1 },		// TLMM east: gpio69 (the amp's reset)
 	{ 0x171c0000, 0x0002c000, 1 },		// the audio SLIMbus controller, its NGD at +0x1000 (qcom_slim_ngd.cpp, OP12c)
 	{ 0x03940000, 0x00001000, 1 },		// TLMM north: gpio64 (the WCD9340's reset)
 	{ 0x18832000, 0x00001000, 1 },		// WCN3990: the shadow registers (source write-index doorbells, qcom_wcn3990.cpp)

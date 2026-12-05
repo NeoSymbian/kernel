@@ -390,6 +390,15 @@ TInt Slim_Start()
 	return KErrNone;
 	}
 
+// a new ADSP generation: our side starts again from nothing at the next use (after its HAL SlimStart)
+void Slim_Forget()
+	{
+	Powered = EFalse;
+	if (!Running)
+		Step = Error = 0;
+	La[0] = La[1] = 0xff;
+	}
+
 // our side up now, in the caller's thread (the first call or recording); KErrNotReady before the ADSP powered the bus
 TInt Slim_Ensure()
 	{

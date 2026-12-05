@@ -576,7 +576,7 @@ void Ipa_Report(void (*aSay)(const char*, ...))
 	TUint32 fsr = 0, fsynr = 0;
 	TUint64 far = 0;
 	if (Smmu_Fault(fsr, far, fsynr) == KErrNone)
-		aSay("ipa: smmu fsr %08x far %08x fsynr %08x stream %x", fsr, (TUint32)far, fsynr, Smmu_FaultStream());
+		aSay("ipa: smmu fsr %08x far %08x fsynr %08x", fsr, (TUint32)far, fsynr);
 	}
 
 static TA64DevState IpaStatus(TDes8& aDetail)

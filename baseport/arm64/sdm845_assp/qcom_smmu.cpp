@@ -15,12 +15,11 @@
 #include "qcom_smmu.h"
 
 const TUint32 KSmmu = 0x15000000;
-const TUint64 KHoleBase = 0x8e000000, KHoleEnd = 0x95800000;	// the 6T DTB's mpss carve-out (qcom_mss.cpp KMpssPhys)
 // GR0
 enum { ECr0 = 0x000, EIdr0 = 0x020, EIdr1 = 0x024, ETlbiAllNsnh = 0x068, ETlbGSync = 0x070, ETlbGStatus = 0x074,
 	ESmr = 0x800, ES2cr = 0xc00 };
 // GR1 (one page up)
-enum { ECbar = 0x000, ECbfrsynra = 0x400, ECba2r = 0x800 };
+enum { ECbar = 0x000, ECba2r = 0x800 };
 // a context bank
 enum { ESctlr = 0x000, EActlr = 0x004, ETcr2 = 0x010, ETtbr0 = 0x020, ETcr = 0x030, EMair0 = 0x038, EMair1 = 0x03c,
 	EFsr = 0x058, EFar = 0x060, EFsynr0 = 0x068, ETlbiAll = 0x618, ETlbSync = 0x7f0, ETlbStatus = 0x7f4 };
@@ -49,17 +48,16 @@ static void Wait(volatile TUint32& aStatus)
 static TInt BankSetup()
 	{
 	NKern::ThreadEnterCS();
-	TInt r = Epoc::AllocPhysicalRam(0x3000, Tbl);				// level 0, level 1, level 2 for 2-3 GB
+	TInt r = Epoc::AllocPhysicalRam(0x2000, Tbl);				// level 0, then level 1
 	DPlatChunkHw* chunk = NULL;
 	if (r == KErrNone)
-		r = DPlatChunkHw::New(chunk, Tbl, 0x3000, EMapAttrSupRw | EMapAttrBufferedNC);
+		r = DPlatChunkHw::New(chunk, Tbl, 0x2000, EMapAttrSupRw | EMapAttrBufferedNC);
 	NKern::ThreadLeaveCS();
 	if (r != KErrNone)
 		return r;
 	volatile TUint64* l0 = (volatile TUint64*)chunk->LinearAddress();
 	volatile TUint64* l1 = l0 + 512;
-	volatile TUint64* l2 = l0 + 1024;
-	for (TInt i = 0; i < 1536; ++i)
+	for (TInt i = 0; i < 1024; ++i)
 		l0[i] = 0;
 	l0[0] = (Tbl + 0x1000) | 3;									// table descriptor -> level 1
 	// block: valid (bit 0, bit 1 clear), AttrIndx 0 (MAIR attr 0), AP 01 (read/write at any level), SH 10 (outer),
@@ -67,14 +65,6 @@ static TInt BankSetup()
 	const TUint64 KBlock = 1 | (0ull << 2) | (1ull << 6) | (2ull << 8) | (1ull << 10);
 	for (TUint64 i = 0; i < 4; ++i)
 		l1[i] = (i << 30) | KBlock;
-	// 2-3 GB in 2 MB blocks with the modem's MPSS left out: a stray DMA read there (seen as fatal NoC security errors
-	// at Wi-Fi start, 6T 2026-12-03..05) becomes a context fault here, with its stream in CBFRSYNRA (monitor "ipa")
-	l1[2] = (Tbl + 0x2000) | 3;
-	for (TUint64 i = 0; i < 512; ++i)
-		{
-		TUint64 pa = 0x80000000ull + (i << 21);
-		l2[i] = pa >= KHoleBase && pa < KHoleEnd ? 0 : pa | KBlock;
-		}
 	Table = l0;
 	__e32_memory_barrier();
 
@@ -168,9 +158,4 @@ TInt Smmu_Fault(TUint32& aFsr, TUint64& aFar, TUint32& aFsynr)
 	aFar = *(volatile TUint64*)&C(Cb, EFar);
 	aFsynr = C(Cb, EFsynr0);
 	return KErrNone;
-	}
-
-TUint32 Smmu_FaultStream()
-	{
-	return Cb < 0 ? 0 : G1(ECbfrsynra + 4 * Cb) & 0xffff;
 	}

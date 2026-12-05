@@ -9,6 +9,5 @@
 TInt Smmu_IdentityMap(TUint32 aId, TUint32 aMask);
 // the context's fault status/address for the monitor (KErrNotReady before Smmu_IdentityMap)
 TInt Smmu_Fault(TUint32& aFsr, TUint64& aFar, TUint32& aFsynr);
-TUint32 Smmu_FaultStream();	// the stream id of the context's last fault (CBFRSYNRA)
 void Smmu_GlobalFault(TUint32& aGfsr, TUint64& aGfar, TUint32& aGfsynr0);	// unmatched/global faults (sGFSR)
 #endif

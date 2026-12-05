@@ -84,6 +84,10 @@ static TBool WriteAllowed(TUint64 aLba, TInt aCount)
 	return KWritable && p.iFound == 1 && aCount > 0 && aLba >= p.iFirst && aLba + aCount - 1 <= p.iLast;
 	}
 
+// OP13: the one block Ufs_WriteGptSector is writing (the A/B slot byte in the GPT of boot_a's LUN); -1: none
+static TInt GptArmLun = -1;
+static TUint32 GptArmBlock;
+
 struct TLun { TUint32 iBlocks, iBlockSize; };
 const TInt KLuns = 8;
 const TInt KWlunDevice = 0xd0;					// the UFS device well-known LUN (UPIU LUN field)
@@ -405,6 +409,9 @@ static TInt Build(TInt aSlot, TInt aLun, const TUint8* aCdb, TUint32 aBytes)
 		const TUint32 bs = Luns[KWriteLun].iBlockSize, per = bs / KA64BlkSector;
 		if (aLun == KWriteLun && per && aBytes == Be16(aCdb + 7) * bs &&
 			WriteAllowed((TUint64)Be32(aCdb + 2) * per, (TInt)(Be16(aCdb + 7) * per)))
+			break;
+		if (aLun == GptArmLun && Be32(aCdb + 2) == GptArmBlock && Be16(aCdb + 7) == 1 &&	// OP13: the checked GPT block
+			aBytes == Luns[aLun].iBlockSize)
 			break;
 		return KErrAccessDenied;
 		}
@@ -976,14 +983,14 @@ TUint32 A64BlkDev_EraseBlock() { return Luns[KWriteLun].iBlockSize; }	// FAT's c
 // shortcut: no UNMAP (A64BlkDev_Discard stays the weak no-op): a 2.79 GB C: on a 128 GB device can do without; add it
 // when C: or E: grows
 
-static TInt WriteBlocks(TUint32 aBlock, TUint32 aCount)	// from Buf(0)
+static TInt WriteBlocks(TUint32 aBlock, TUint32 aCount, TInt aLun = KWriteLun)	// from Buf(0)
 	{
 	// shortcut: FUA on every write (no flush at shutdown yet); SYNCHRONIZE CACHE at power-down would be faster
 	TUint8 cdb[16] = { 0x2a, 0x08 };
 	PutBe32(cdb + 2, aBlock);
 	cdb[7] = (TUint8)(aCount >> 8);
 	cdb[8] = (TUint8)aCount;
-	return Scsi(KWriteLun, cdb, aCount * Luns[KWriteLun].iBlockSize);
+	return Scsi(aLun, cdb, aCount * Luns[aLun].iBlockSize);
 	}
 
 // a block request with the error handling around it: a broken link is reset and restored, then the request runs
@@ -1216,6 +1223,82 @@ TInt Ufs_FindPart(const char* aName, TInt& aLun, TUint64& aFirst, TUint64& aCoun
 	aFirst = f.iFirst * per;
 	aCount = (f.iLast - f.iFirst + 1) * per;
 	return KErrNone;
+	}
+
+// OP13: one 512-byte sector of the GPT on boot_a's LUN, for qcom_bootctrl.cpp. Only these bytes may change, checked
+// against what is on the device: a GPT header's two CRCs (bytes 16-19, 88-91), or byte 54 (the A/B slot byte) of the
+// boot_a / boot_b entries in either entry array. Its 4 KB block is read, compared, then written back whole.
+static TBool BootEntry(const TUint8* aE)				// UTF-16 "boot_a" or "boot_b"
+	{
+	const char* const name = "boot_a";
+	for (TInt c = 0; c < 7; ++c)						// the six characters and the terminator
+		{
+		const TUint8 ch = aE[56 + 2 * c];
+		if (!(c == 5 ? ch == 'a' || ch == 'b' : ch == (TUint8)name[c]) || aE[57 + 2 * c])
+			return EFalse;
+		}
+	return ETrue;
+	}
+
+TInt Ufs_WriteGptSector(TUint64 aSector, const TUint8* aNew)
+	{
+	TInt lun;
+	TUint64 first, count;
+	TInt r = Ufs_FindPart("boot_a", lun, first, count);
+	if (r != KErrNone)
+		return r;
+	TLock lock;
+	const TUint32 bs = Luns[lun].iBlockSize;
+	if (lun == KWriteLun || bs < KA64BlkSector || bs > (TUint32)KXfer)
+		return KErrAccessDenied;
+	const TUint32 per = bs / KA64BlkSector, block = (TUint32)(aSector / per), off = (TUint32)(aSector % per) * KA64BlkSector;
+	TUint32 hdr[2] = { 1, 0 }, n = 0, size = 0;
+	TUint64 ent[2];
+	for (TInt c = 0; c < 2; ++c)						// both headers: where the GPT's own blocks are
+		{
+		if ((r = ReadBlocks(lun, hdr[c], 1)) != KErrNone)
+			return r;
+		if (memcompare(Data, 8, (const TUint8*)"EFI PART", 8) != 0)
+			return KErrCorrupt;
+		if (!c)
+			hdr[1] = (TUint32)*(TUint64*)(Data + 32);		// AlternateLBA
+		ent[c] = *(TUint64*)(Data + 72);
+		if (c && (n != *(TUint32*)(Data + 80) || size != *(TUint32*)(Data + 84)))
+			return KErrCorrupt;							// the two copies must describe the same array
+		n = *(TUint32*)(Data + 80);
+		size = *(TUint32*)(Data + 84);
+		}
+	if (size < 128 || bs % size || n > 1024)
+		return KErrCorrupt;
+	const TBool header = (block == hdr[0] || block == hdr[1]) && !off;
+	TBool inArray = EFalse;
+	for (TInt c = 0; c < 2; ++c)
+		inArray |= block >= ent[c] && block < ent[c] + (n * size + bs - 1) / bs;
+	if (!header && !inArray)
+		return KErrAccessDenied;
+	if ((r = ReadBlocks(lun, block, 1)) != KErrNone)
+		return r;
+	TInt changed = 0;
+	for (TUint32 i = 0; i < KA64BlkSector; ++i)
+		{
+		const TUint32 p = off + i;
+		if (Data[p] == aNew[i])
+			continue;
+		++changed;
+		if (header ? !((p >= 16 && p < 20) || (p >= 88 && p < 92)) : p % size != 54 || !BootEntry(Data + p / size * size))
+			{
+			Log("gpt write refused: lun %d block %d byte %d", lun, block, p);
+			return KErrAccessDenied;
+			}
+		}
+	if (!changed)
+		return KErrNone;
+	memcpy(Data + off, aNew, KA64BlkSector);
+	GptArmLun = lun, GptArmBlock = block;
+	r = WriteBlocks(block, 1, lun);
+	GptArmLun = -1;
+	Log("gpt: lun %d block %d sector %d: %d bytes changed -> %d", lun, block, off / KA64BlkSector, changed, r);
+	return r;
 	}
 
 static TBool Is(const TDesC8& aWord, const char* aLit)

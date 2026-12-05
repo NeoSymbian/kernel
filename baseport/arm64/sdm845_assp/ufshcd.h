@@ -18,6 +18,7 @@ TInt Ufs_FindPart(const char* aName, TInt& aLun, TUint64& aFirst, TUint64& aCoun
 																				// 512-byte sectors
 TInt Ufs_ReadPart(TInt aLun, TUint64 aLba, TInt aCount, TUint8* aBuf);			// 512-byte sectors of a LUN
 TInt Ufs_BlockSize(TInt aLun);									// its block size in bytes; 0: no such LUN (OP13)
+TInt Ufs_WriteGptSector(TUint64 aSector, const TUint8* aNew);	// OP13: boot_a's LUN, only the A/B slot bytes + CRCs
 
 // ---- the vendor (strong definitions in qcom_ufs.cpp), in the order the core calls them
 TBool UfsVop_Clocked();				// may the host's registers be touched (power domain and interface clock on)?

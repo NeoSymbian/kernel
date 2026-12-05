@@ -4,8 +4,10 @@
 // Pixel's (sdm670_assp/qcom_bootctrl.cpp, FS5b): byte 6 of the boot_a / boot_b entries' attribute field (attribute
 // bits 48-55) = priority (bits 0-1), active (2), retry count (3-5), successful (6), unbootable (7). On the 6T they
 // sit in UFS LUN 4's GPT, in 4 KB blocks, read through Ufs_ReadPart in 512-byte sectors.
-// shortcut: no writes (the owner's call, OP13: watch first whether OnePlus's ABL counts slot b's tries on normal
-// boots); A64Slot_MarkOk and A64Slot_BootDry stay a64_blk.cpp's weak defaults until OP13c ports the Pixel's writes.
+// Unlike the Pixel's, OnePlus's ABL counts a slot's tries on normal boots itself (seen 2026-12-05: slot b 6 -> 5 after
+// one boot), so there is no BootCount here: the one write is "this slot booted successfully" (A64Slot_MarkOk, which
+// neoui calls through HAL ENeoHalBootOk once the launcher is drawn). It goes through Ufs_WriteGptSector, which lets
+// only the slot bytes and the GPT CRCs change: both copies, the backup first, each read back with its CRCs.
 #include <kernel/kern_priv.h>
 #include "a64_blk.h"
 #include "a64_device.h"
@@ -119,6 +121,16 @@ static void Fmt(TDes8& aOut, const char* aFmt, ...)
 	VA_END(list);
 	}
 
+// Kern::Printf formats into 256 bytes and faults past them: long results go out in pieces
+static void PrintLong(const TDesC8& aText)
+	{
+	for (TInt i = 0; i < aText.Length(); i += 200)
+		{
+		TPtrC8 piece = aText.Mid(i, Min(200, aText.Length() - i));
+		Kern::Printf("[slot] %S", &piece);
+		}
+	}
+
 static void Describe(TDes8& aOut, TInt aSlot, TUint8 aAttr)
 	{
 	Fmt(aOut, "%c %02x: priority %d%s, retries %d%s%s", 'a' + aSlot, aAttr, aAttr & 3, aAttr & KActive ? " active" : "",
@@ -176,12 +188,66 @@ void A64Slot_Show(TDes8& aOut)
 		Describe(aOut, 0, Primary.Attr(0));
 		aOut.Append((const TUint8*)"; ", 2);
 		Describe(aOut, 1, Primary.Attr(1));
-		Fmt(aOut, "; lun %d GPT copies at blocks %d and %d agree (read only)", Lun, (TInt)Primary.iHdrBlock,
+		Fmt(aOut, "; lun %d GPT copies at blocks %d and %d agree", Lun, (TInt)Primary.iHdrBlock,
 			(TInt)Backup.iHdrBlock);
 		}
 	else
 		Fmt(aOut, "GPT on lun %d -> %d", Lun, r);
 	Locked(EFalse);
+	}
+
+// set the slot byte in one copy: the entry sector, then the header sector, then read back
+static TInt Update(TGpt& aG, TInt aSlot, TUint8 aNew, TBool aDryRun, TDes8& aOut)
+	{
+	const TInt off = aG.iSlot[aSlot] * aG.iEntrySize + 54, bytes = aG.iEntries * aG.iEntrySize;
+	const TUint32 oldEnt = Get32(aG.iHdr + 88), oldHdr = Get32(aG.iHdr + 16);
+	const TUint8 old = aG.iEnt[off];
+	aG.iEnt[off] = aNew;
+	Put32(aG.iHdr + 88, Crc32(aG.iEnt, bytes));
+	Put32(aG.iHdr + 16, 0);
+	Put32(aG.iHdr + 16, Crc32(aG.iHdr, Get32(aG.iHdr + 12)));
+	const TUint64 entSector = aG.iEntBlock * Per + off / KA64BlkSector;
+	Fmt(aOut, "[hdr %d: sector %d+%d %02x>%02x crc %08x>%08x hcrc %08x>%08x] ", (TInt)aG.iHdrBlock, (TInt)entSector,
+		off % KA64BlkSector, old, aNew, oldEnt, Get32(aG.iHdr + 88), oldHdr, Get32(aG.iHdr + 16));
+	if (aDryRun)
+		return KErrNone;
+	TInt r = Ufs_WriteGptSector(entSector, aG.iEnt + (off / KA64BlkSector) * KA64BlkSector);
+	if (r == KErrNone)
+		r = Ufs_WriteGptSector(aG.iHdrBlock * Per, aG.iHdr);
+	if (r == KErrNone)
+		r = aG.Load(aG.iHdrBlock);						// read back: both CRCs and the byte
+	if (r == KErrNone && aG.iEnt[off] != aNew)
+		r = KErrCorrupt;
+	return r;
+	}
+
+// "slot ok" (aDryRun: what would be written) / "slot ok now" and HAL ENeoHalBootOk: the booted slot successful
+TInt A64Slot_MarkOk(TBool aDryRun, TDes8& aOut)
+	{
+	const TInt slot = A64Slot_Current() - 'a';
+	Locked(ETrue);
+	TInt r = Current ? LoadBoth() : KErrNotReady;
+	if (r == KErrNone)
+		{
+		const TUint8 old = Primary.Attr(slot);
+		if (old & KOk)
+			Fmt(aOut, "slot %c already successful (%02x)", 'a' + slot, old);
+		else
+			{
+			Fmt(aOut, "%s slot %c successful: ", aDryRun ? "would mark" : "marking", 'a' + slot);
+			r = Update(Backup, slot, old | KOk, aDryRun, aOut);			// the backup first
+			if (r == KErrNone)
+				r = Update(Primary, slot, old | KOk, aDryRun, aOut);
+			if (!aDryRun && r == KErrNone)
+				r = LoadBoth();										// both copies again, agreeing
+			Fmt(aOut, "-> %d", r);
+			}
+		}
+	else
+		Fmt(aOut, "GPT -> %d: nothing written", r);
+	Locked(EFalse);
+	PrintLong(aOut);
+	return r;
 	}
 
 static TA64DevState SlotStatus(TDes8& aDetail)

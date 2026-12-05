@@ -417,12 +417,10 @@ static TInt WlanMsa(const SIo& aIo)
 				slot = i;
 		if (slot < 0)
 			return KErrOverflow;
-		// SDM845's modem firmware needs time between its MSA_INFO reply and the first assign: sooner, it hits a
-		// security violation (TZ: MEM_NOC/SYSTEM_NOC SEC errors in MPSS) and the whole SoC freezes into crash-dump
-		// (6T 2026-12-03..05). Linux ath10k qmi.c sleeps 20 ms here; on the 6T's OxygenOS 11 modem 20 ms still
-		// crashed 1 boot in 3. shortcut: a fixed wait, not a handshake; raise it if the crash comes back
+		// as Linux ath10k qmi.c: 20 ms between the MSA_INFO reply and the first assign (an SDM845 modem firmware's
+		// security violation). The 6T's own crash at this point was the MSA's place, not this (see MsaAlloc)
 		if (!Msa[0].iSize && !Msa[1].iSize)
-			NKern::Sleep(NKern::TimerTicks(200));
+			NKern::Sleep(NKern::TimerTicks(20));
 		SScmVmPerm dst[3] = { { KScmVmidMssMsa, KScmPermRw }, { KVmidWlan, KScmPermRw }, { KVmidWlanCe, KScmPermRw } };
 		TUint64 owners = 1ull << KScmVmidHlos;
 		TInt r = Scm_AssignMem(phys, size, owners, dst, aIo.iBuf ? 2 : 3);	// iBuf = secure: no WLAN_CE

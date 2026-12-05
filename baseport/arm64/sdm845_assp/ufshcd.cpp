@@ -1104,6 +1104,8 @@ TInt Ufs_ReadPart(TInt aLun, TUint64 aLba, TInt aCount, TUint8* aBuf)	// 512-byt
 	return ReadRetry(aLun, aLba * KA64BlkSector, aCount * KA64BlkSector, aBuf);
 	}
 
+TInt Ufs_BlockSize(TInt aLun) { return aLun >= 0 && aLun < KLuns && Luns[aLun].iBlocks ? (TInt)Luns[aLun].iBlockSize : 0; }
+
 TInt A64BlkDev_Read(TUint64 aLba, TInt aCount, TUint8* aBuf)	// 512-byte sectors of the selected LUN
 	{
 	return Ufs_ReadPart(Cur, aLba, aCount, aBuf);

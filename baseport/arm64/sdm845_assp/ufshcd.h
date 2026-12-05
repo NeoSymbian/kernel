@@ -17,6 +17,7 @@ void Ufs_Delay(TInt aUs);										// busy below 1 ms, else sleeps (thread conte
 TInt Ufs_FindPart(const char* aName, TInt& aLun, TUint64& aFirst, TUint64& aCount);	// GPT name, once on any LUN;
 																				// 512-byte sectors
 TInt Ufs_ReadPart(TInt aLun, TUint64 aLba, TInt aCount, TUint8* aBuf);			// 512-byte sectors of a LUN
+TInt Ufs_BlockSize(TInt aLun);									// its block size in bytes; 0: no such LUN (OP13)
 
 // ---- the vendor (strong definitions in qcom_ufs.cpp), in the order the core calls them
 TBool UfsVop_Clocked();				// may the host's registers be touched (power domain and interface clock on)?

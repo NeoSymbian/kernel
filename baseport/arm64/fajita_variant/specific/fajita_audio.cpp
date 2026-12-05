@@ -255,19 +255,19 @@ static TInt AmpProbe()
 	if (AmpReady)
 		return KErrNone;
 	Mmio(KGcc + 0x5200c) |= (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 14);	// wrap0 AHB, core, SE4
-	for (TInt t = 0; t < 100 && (Mmio(KGcc + 0x117004) | Mmio(KGcc + 0x117008) | Mmio(KGcc + 0x1174f0)) >> 31; ++t)
+	for (TInt t = 0; t < 100 && (Mmio(KGcc + 0x17004) | Mmio(KGcc + 0x17008) | Mmio(KGcc + 0x174f0)) >> 31; ++t)
 		Us(10);
-	Mmio(KGcc + 0x1174f8) = 1;									// SE4's RCG: XO / 1
-	Mmio(KGcc + 0x1174f4) |= 1;
-	for (TInt t = 0; t < 100 && (Mmio(KGcc + 0x1174f4) & 1); ++t)
+	Mmio(KGcc + 0x174f8) = 1;									// SE4's RCG: XO / 1
+	Mmio(KGcc + 0x174f4) |= 1;
+	for (TInt t = 0; t < 100 && (Mmio(KGcc + 0x174f4) & 1); ++t)
 		Us(10);
 	PinCtl(KSouth, 89) = 2 << 2;								// qup4: function 2 on gpio89, 3 on gpio90; 2 mA
 	PinCtl(KSouth, 90) = 3 << 2;
 	TInt r = I2c_Open(KAmpEngine, KSe4, 400);
 	if (r != 3)
 		{
-		Kern::Printf("[audio] amp I2C (QUP0 SE4) -> %d: cbcr %x %x %x", r, Mmio(KGcc + 0x117004), Mmio(KGcc + 0x117008),
-			Mmio(KGcc + 0x1174f0));
+		Kern::Printf("[audio] amp I2C (QUP0 SE4) -> %d: cbcr %x %x %x", r, Mmio(KGcc + 0x17004), Mmio(KGcc + 0x17008),
+			Mmio(KGcc + 0x174f0));
 		return r < 0 ? r : KErrNotSupported;
 		}
 	volatile TUint32& io = *(volatile TUint32*)A64_Io(KTlmm + KEast + 0x1000 * 69 + 4);

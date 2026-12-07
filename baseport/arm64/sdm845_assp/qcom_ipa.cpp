@@ -567,7 +567,7 @@ static TInt Notice(TBool aArm, DThread* aThread, TRequestStatus* aStatus)
 		aThread->Open();
 		NKern::ThreadLeaveCS();
 		NKern::FMWait(&CellLock);
-		DThread* dead = NotifyThread && NotifyThread->iMState == DThread::EDead ? NotifyThread : NULL;
+		DThread* dead = NotifyThread && NotifyThread->iExitType != EExitPending ? NotifyThread : NULL;
 		if (dead)
 			NotifyThread = NULL;								// a restarted NEONET takes over its dead one's wait
 		TBool busy = NotifyThread != NULL;

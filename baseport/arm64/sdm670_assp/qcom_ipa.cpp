@@ -204,8 +204,7 @@ static TInt ChannelStop(TInt aCh)
 			return KErrNone;
 		if (s != 2 && s != 4)									// STARTED or STOP_IN_PROC
 			break;
-		if (s == 2)
-			G(EChCmd) = (2u << 24) | aCh;						// STOP
+		G(EChCmd) = (2u << 24) | aCh;							// STOP, again while in progress (Linux -EAGAIN)
 		for (TInt t = 0; t < 50 && State(G(ChReg(aCh, EChCntxt0))) != 3; ++t)
 			Kern::NanoWait(100000);
 		}
@@ -568,10 +567,19 @@ static TInt Notice(TBool aArm, DThread* aThread, TRequestStatus* aStatus)
 		aThread->Open();
 		NKern::ThreadLeaveCS();
 		NKern::FMWait(&CellLock);
+		DThread* dead = NotifyThread && NotifyThread->iMState == DThread::EDead ? NotifyThread : NULL;
+		if (dead)
+			NotifyThread = NULL;								// a restarted NEONET takes over its dead one's wait
 		TBool busy = NotifyThread != NULL;
 		if (!busy)
 			NotifyThread = aThread, NotifyStatus = aStatus, NotifyDue |= RxQCount != 0;
 		NKern::FMSignal(&CellLock);
+		if (dead)
+			{
+			NKern::ThreadEnterCS();
+			dead->Close(NULL);
+			NKern::ThreadLeaveCS();
+			}
 		if (busy)
 			{
 			NKern::ThreadEnterCS();

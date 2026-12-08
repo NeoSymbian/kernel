@@ -639,8 +639,14 @@ static void RxEvent(const TUint8* aEvent)						// a filled AP_MODEM_RX buffer: s
 	memcpy(&xfer, aEvent, 4);
 	memcpy(&len, aEvent + 8, 2);
 	TInt buf = RxOf[(xfer - (TUint32)RxRing.iMem.iPhys) / 16 % RxRing.iCount];
+	// QMAP frames start at any byte: parsed in cached RAM, as the uncached buffer faults on a misaligned load
+	// (C10e, Pixel: an ldrh of a frame's length at an odd address); copied whole in 16-byte steps from its aligned start
+	static TUint8 copy[KLanBufSize] __attribute__((aligned(16)));
 	if (len <= KLanBufSize)
-		Deaggregate(RxBuf[buf].iLin, len);
+		{
+		memcpy(copy, RxBuf[buf].iLin, (len + 15) & ~15u);
+		Deaggregate(copy, len);
+		}
 	RxOf[RxRing.iNext % RxRing.iCount] = (TUint8)buf;
 	RxPost(RxRing, RxBuf[buf].iPhys);
 	}

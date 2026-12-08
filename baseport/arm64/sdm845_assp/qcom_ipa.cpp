@@ -215,23 +215,6 @@ static TInt ChannelStop(TInt aCh)
 	return KErrTimedOut;
 	}
 
-// Linux gsi_channel_reset: RESET a stopped (or failed) channel, twice for RX on v3.5.1 (a hardware quirk), then
-// program it again; its ring starts over at index 0
-static void ChannelReset(TInt aCh, SRing& aRing, TBool aToIpa, TInt aEv, TUint32 aTlv)
-	{
-	for (TInt n = aToIpa ? 1 : 2; n > 0; --n)
-		{
-		Kern::NanoWait(1000000);								// "a short delay is required before a RESET"
-		TUint32 s = State(G(ChReg(aCh, EChCntxt0)));
-		if (s != 3 && s != 0xf)
-			continue;											// already ALLOCATED: nothing to reset
-		G(EChCmd) = (9u << 24) | aCh;							// RESET
-		WaitState(ChReg(aCh, EChCntxt0), 1);
-		}
-	aRing.iNext = 0;
-	ChannelProgram(aCh, aRing, aToIpa, aEv, 0x200, aTlv);
-	}
-
 // ---- immediate commands on AP_COMMAND_TX (channel 4, event ring 0): one TRE per command, one transaction
 const TInt KCmdCh = 4, KCmdEv = 0, KLanCh = 5, KLanEv = 1;
 static SRing CmdRing, CmdEvRing, LanRing, LanEvRing;
@@ -728,11 +711,13 @@ static TInt DataStart(TInt aMux)
 		r = ChannelStart(KRxCh);
 	if (r != KErrNone)
 		return r;
-	for (TInt i = 0; i < KRxBufs; ++i)
+	static TBool posted;										// once: a stop keeps them posted (no reset)
+	for (TInt i = 0; !posted && i < KRxBufs; ++i)
 		{
 		RxOf[RxRing.iNext % RxRing.iCount] = (TUint8)i;
 		RxPost(RxRing, RxBuf[i].iPhys);
 		}
+	posted = ETrue;
 	Dsb();
 	G(EChDoorbell + 8 * KRxCh) = RingAddr(RxRing, RxRing.iNext);
 	SetStarted(ETrue, aMux);
@@ -740,8 +725,9 @@ static TInt DataStart(TInt aMux)
 	return KErrNone;
 	}
 
-// op 3, a failed op 2 and the teardown (DataLock held): stop and reset both channels, drop what is queued. Linux only
-// stops them (ipa_stop); the reset also clears the old generation's TREs, so the next start begins from a clean ring
+// op 3, a failed op 2 and the teardown (DataLock held): stop both channels, drop what is queued. Only stopped, as
+// Linux's ipa_endpoint_disable_one: the rings, their posted buffers and pending events carry over to the next start.
+// A RESET here (with the rings starting over at 0) left IPA never filling AP_MODEM_RX again on v3.5.1 (C10e, Pixel)
 static void DataStop()
 	{
 	TBool running = State(G(ChReg(KRxCh, EChCntxt0))) == 2;
@@ -751,21 +737,16 @@ static void DataStop()
 		TxDone += EvDrain(KTxEv, TxEvRing);
 		Kern::NanoWait(100000);
 		}
-	if (running)												// v3.5.1: no RX reset with an aggregation frame open
-		{														// (ipa_endpoint_reset_rx_aggr); closed while buffers
+	if (running)												// v3.5.1: no RX stop with an aggregation frame open
+		{														// (ipa_endpoint_suspend_aggr); closed while buffers
 		R(0x1ec) = 1u << KRxEp;									// are still posted, it lands in one and is dropped
 		for (TInt i = 0; i < 30 && (R(0x10c) & (1u << KRxEp)); ++i)
 			Kern::NanoWait(100000);
 		if (R(0x10c) & (1u << KRxEp))
-			Kern::Printf("[ipa] endpoint %d still aggregating at its reset", KRxEp);
+			Kern::Printf("[ipa] endpoint %d still aggregating at its stop", KRxEp);
 		}
 	ChannelStop(KTxCh);
 	ChannelStop(KRxCh);
-	ChannelReset(KTxCh, TxRing, ETrue, KTxEv, 16);
-	ChannelReset(KRxCh, RxRing, EFalse, KRxEv, 8);
-	EvDrain(KTxEv, TxEvRing);									// the old generation's events, discarded
-	EvDrain(KRxEv, RxEvRing);
-	TxDone = 0;
 	}
 
 static void ModemPause(TBool aOn)	// Linux ipa_endpoint_modem_pause_all: DELAY the modem's TX 3 and 6, SUSPEND its RX 12

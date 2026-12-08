@@ -9,7 +9,7 @@
 // Nokia Corporation - initial contribution.
 //
 // Contributors:
-// The NeoSymbian Authors (2026): each CPU's share is scaled by its capacity now (big.LITTLE, clocks; smooth-ui S3d).
+// The NeoSymbian Authors (2026): each CPU's share is scaled by its capacity now (big.LITTLE, clocks; smooth-ui S3d); a heavy-thread share never exceeds the threads left.
 // Description:
 // e32\nkernsmp\nk_bal.cpp
 // 
@@ -626,6 +626,8 @@ TBool TScheduler::ReBalance(SDblQue& aQ, TBool aCC)
 						}
 					else
 						nh = n / (nact-j);
+					if (nh > n)
+						nh = n;		// NeoSymbian: capacity-scaled shares (S3d) can exceed the heavy threads left
 					n -= nh;
 					for (; nh>0; --nh)
 						{

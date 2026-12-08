@@ -8,11 +8,13 @@
 // config, resource groups); GSI (event rings 0/1, channels 4 AP_COMMAND_TX and 5 AP_LAN_RX, endpoints 5 and 9); the
 // immediate commands that init the header/processing-context/modem SRAM and the route/filter tables; LAN_RX buffers
 // and the default route; then a 1 ms poll recycles LAN_RX and answers the modem's SMP2P "ipa" clock query. The
-// modem's IPA QMI handshake is MODEMD's (telephony modem-proto ipa.rs). No IRQs: everything is polled.
-// Facts (offsets, values, layouts) from Linux drivers/net/ipa: ipa_data-v3.5.1.c, reg/ipa_reg-v3.5.1.c,
-// reg/gsi_reg-v3.5.1.c, ipa_main.c, ipa_mem.c, ipa_table.c, ipa_endpoint.c, ipa_resource.c, gsi.c, gsi_trans.c,
-// ipa_cmd.c, ipa_smp2p.c; clk-rpmh.c (IP0 = rate / (unit x 1000)) and the sdm670 interconnect data.
-// shortcut: no mobile data endpoints yet (AP_MODEM_TX/RX, C10/L3); LAN_RX packets are counted and dropped.
+// modem's IPA QMI handshake is HWHUB's (neohw crates/hub ipa.rs; HWHUB also calls HAL IpaStart). No IRQs: everything
+// is polled. C10a: mobile data through AP_MODEM_TX/RX and HAL CellLink 0x4e2b (Ipa_CellLinkHal), and the teardown
+// on a modem stop (Ipa_ModemDown, Linux ipa_modem_crashed).
+// Facts (offsets, values, layouts) from Linux drivers/net/ipa: ipa_data-v3.5.1.c, reg/ipa_reg-v3.1.c,
+// reg/gsi_reg-v3.5.1.c, ipa_main.c, ipa_mem.c, ipa_table.c, ipa_endpoint.c, ipa_modem.c, ipa_resource.c, gsi.c,
+// gsi_trans.c, ipa_cmd.c, ipa_smp2p.c; clk-rpmh.c (IP0 = rate / (unit x 1000)) and the sdm670 interconnect data.
+// shortcut: LAN_RX packets (exceptions) are counted and dropped, until something needs them.
 #include <kernel/kern_priv.h>
 #include <platform.h>
 #include "board.h"
@@ -23,6 +25,7 @@
 #include "qcom_smp2p.h"
 #include "qcom_ipa.h"
 #include "a64_device.h"
+#include "a64_mutex.h"
 
 const TUint32 KIpa = 0x01e40000, KShared = 0x01e47000, KGsi = 0x01e04000;
 const TUint32 KIpaFwPhys = 0x8c400000, KIpaFwSize = 0x10000;	// the 6T DTB's ipa-fw carve-out
@@ -153,6 +156,7 @@ static TInt EvRingSetup(TInt aEv, SRing& aRing, TUint32 aCount)
 	return KErrNone;
 	}
 
+static void ChannelProgram(TInt aCh, const SRing& aRing, TBool aToIpa, TInt aEv, TUint32 aQos, TUint32 aTlv);
 static TInt ChannelSetup(TInt aCh, SRing& aRing, TUint32 aCount, TBool aToIpa, TInt aEv, TUint32 aQos, TUint32 aTlv)
 	{
 	aRing.iCount = aCount;
@@ -165,8 +169,15 @@ static TInt ChannelSetup(TInt aCh, SRing& aRing, TUint32 aCount, TBool aToIpa, T
 	G(EChCmd) = (0u << 24) | aCh;								// ALLOCATE
 	if ((r = WaitState(ChReg(aCh, EChCntxt0), 1)) != KErrNone)
 		return r;
+	ChannelProgram(aCh, aRing, aToIpa, aEv, aQos, aTlv);
+	return KErrNone;
+	}
+
+// Linux gsi_channel_program: the context, QoS and GPI scratch; at setup and again after a RESET
+static void ChannelProgram(TInt aCh, const SRing& aRing, TBool aToIpa, TInt aEv, TUint32 aQos, TUint32 aTlv)
+	{
 	G(ChReg(aCh, EChCntxt0)) = 2 | (aToIpa ? 1u << 3 : 0) | ((TUint32)aEv << 14) | (16u << 24);
-	G(ChReg(aCh, EChCntxt0 + 4)) = aCount * 16;
+	G(ChReg(aCh, EChCntxt0 + 4)) = aRing.iCount * 16;
 	G(ChReg(aCh, EChCntxt0 + 8)) = aRing.iMem.iPhys;
 	G(ChReg(aCh, EChCntxt0 + 12)) = 0;
 	G(ChReg(aCh, EChQos)) = aQos;
@@ -175,13 +186,33 @@ static TInt ChannelSetup(TInt aCh, SRing& aRing, TUint32 aCount, TBool aToIpa, T
 	G(ChReg(aCh, EChScratch0 + 8)) = (aTlv * 16) << 16;		// max outstanding TRE bytes
 	TUint32 s3 = G(ChReg(aCh, EChScratch0 + 12));
 	G(ChReg(aCh, EChScratch0 + 12)) = (s3 & 0xffff) | (0x20u << 16);	// outstanding threshold 2 x 16
-	return KErrNone;
 	}
 
 static TInt ChannelStart(TInt aCh)
 	{
 	G(EChCmd) = (1u << 24) | aCh;								// START
 	return WaitState(ChReg(aCh, EChCntxt0), 2);
+	}
+
+// Linux gsi_channel_stop_retry: STOP, again while it is in progress; an allocated (never started) channel is stopped
+static TInt ChannelStop(TInt aCh)
+	{
+	for (TInt i = 0; i < 10; ++i)
+		{
+		TUint32 s = State(G(ChReg(aCh, EChCntxt0)));
+		if (s == 1 || s == 3)
+			return KErrNone;
+		if (s != 2 && s != 4)									// STARTED or STOP_IN_PROC
+			break;
+		G(EChCmd) = (2u << 24) | aCh;							// STOP, again while in progress (Linux -EAGAIN)
+		for (TInt t = 0; t < 50 && State(G(ChReg(aCh, EChCntxt0))) != 3; ++t)
+			Kern::NanoWait(100000);
+		}
+	TUint32 s = State(G(ChReg(aCh, EChCntxt0)));
+	if (s == 3)
+		return KErrNone;
+	Kern::Printf("[ipa] gsi channel %d: state %d, would not stop", aCh, s);
+	return KErrTimedOut;
 	}
 
 // ---- immediate commands on AP_COMMAND_TX (channel 4, event ring 0): one TRE per command, one transaction
@@ -198,8 +229,9 @@ static void Put64(TUint8* aP, TUint64 aV) { memcpy(aP, &aV, 8); }
 static void Put32(TUint8* aP, TUint32 aV) { memcpy(aP, &aV, 4); }
 static void Put16(TUint8* aP, TUint16 aV) { memcpy(aP, &aV, 2); }
 
-// events up to the hardware's write pointer (EV_CH_E_CNTXT_4): returns how many, acknowledged through the doorbell
-static TUint32 EvDrain(TInt aEv, SRing& aRing, TUint32* aLastXfer = NULL)
+// events up to the hardware's write pointer (EV_CH_E_CNTXT_4): returns how many, acknowledged through the doorbell;
+// aEach sees every event (Linux struct gsi_event: xfer_ptr le64, len le16, code, type, channel)
+static TUint32 EvDrain(TInt aEv, SRing& aRing, TUint32* aLastXfer = NULL, void (*aEach)(const TUint8*) = NULL)
 	{
 	TUint32 hw = (G(ChReg(aEv, EEvCntxt4)) - (TUint32)aRing.iMem.iPhys) / 16 % aRing.iCount;
 	TUint32 n = 0;
@@ -208,6 +240,8 @@ static TUint32 EvDrain(TInt aEv, SRing& aRing, TUint32* aLastXfer = NULL)
 		const TUint8* e = aRing.iMem.iLin + 16 * (aRing.iNext % aRing.iCount);
 		if (aLastXfer)
 			memcpy(aLastXfer, e, 4);							// xfer_ptr low 32 bits: the transaction's last TRE
+		if (aEach)
+			aEach(e);
 		++aRing.iNext;
 		++n;
 		}
@@ -312,6 +346,18 @@ static SCmd TableInit(TUint16 aOp, TUint32 aSrc, TUint32 aSize, TUint32 aHash, T
 	return c;
 	}
 
+// REGISTER_WRITE (v3.5.1 payload: flags, offset le16, value, mask, clear options); a mask of 0 writes nothing, and
+// aClearFull waits for the whole pipeline to drain first (Linux ipa_cmd_register_write_add)
+static SCmd RegWrite(TUint32 aOff, TUint32 aValue, TUint32 aMask, TBool aClearFull)
+	{
+	SCmd c = { 0xc, { 0 } };
+	Put16(c.iPayload + 2, (TUint16)aOff);
+	Put32(c.iPayload + 4, aValue);
+	Put32(c.iPayload + 8, aMask);
+	Put32(c.iPayload + 12, aClearFull ? 2 : 0);
+	return c;
+	}
+
 static SCmd DmaZero(TUint32 aSram, TUint32 aSize)
 	{
 	SCmd c = { 0x13, { 0 } };									// DMA_SHARED_MEM, write into IPA SRAM
@@ -321,20 +367,36 @@ static SCmd DmaZero(TUint32 aSram, TUint32 aSize)
 	return c;
 	}
 
+// ipa_table_setup: routes (15 x the zero rule) and filters (bitmap + 3 endpoints), unused filter tails zeroed
+static TInt Tables()
+	{
+	SCmd tbl[8];
+	tbl[0] = TableInit(0x7, Table.iPhys + 0x10, 0x78, 0x488, 0x508);
+	tbl[1] = TableInit(0x8, Table.iPhys + 0x10, 0x78, 0x588, 0x608);
+	tbl[2] = TableInit(0x3, Table.iPhys + 0x08, 0x20, 0x288, 0x308);
+	tbl[3] = DmaZero(0x328, 0x58);
+	tbl[4] = DmaZero(0x2a8, 0x58);
+	tbl[5] = TableInit(0x4, Table.iPhys + 0x08, 0x20, 0x388, 0x408);
+	tbl[6] = DmaZero(0x428, 0x58);
+	tbl[7] = DmaZero(0x3a8, 0x58);
+	return Command(tbl, 8);
+	}
+
 // ---- LAN_RX: buffers posted, recycled as their events come
 const TInt KLanBufs = 32;
 const TUint32 KLanBufSize = 8192;
 static SDma LanBuf[KLanBufs];
 
-static void LanPost(TInt aBuf)
+static void RxPost(SRing& aRing, TPhysAddr aBuf)				// one 8 KB receive buffer (LAN_RX, AP_MODEM_RX)
 	{
-	TUint8* tre = LanRing.iMem.iLin + 16 * (LanRing.iNext % LanRing.iCount);
-	Put64(tre, LanBuf[aBuf].iPhys);
+	TUint8* tre = aRing.iMem.iLin + 16 * (aRing.iNext % aRing.iCount);
+	Put64(tre, aBuf);
 	Put16(tre + 8, (TUint16)KLanBufSize);
 	Put16(tre + 10, 0);
 	Put32(tre + 12, 0x00020200);								// XFER + IEOT
-	++LanRing.iNext;
+	++aRing.iNext;
 	}
+static void LanPost(TInt aBuf) { RxPost(LanRing, LanBuf[aBuf].iPhys); }
 
 static void Config()
 	{
@@ -384,6 +446,472 @@ static void Endpoints()
 	R(0x840 + e9) = 1;											// STATUS
 	}
 
+// ---- C10a: mobile data. AP_MODEM_TX = channel 3 -> endpoint 2 (event ring 2, 512 TREs, TLV 16) and AP_MODEM_RX =
+// endpoint 10 -> channel 6 (event ring 3, 256 TREs, TLV 8), QMAP framed (ipa_data-v3.5.1.c). Every packet carries a
+// 4-byte QMAP header {flags: command bit 7, pad length bits 5:0; mux id; length (big endian, padding included)}; the
+// kernel adds it on the way out and splits IPA's aggregated downlink buffers, so the user side sees bare IP packets.
+// Checksum offload stays off (the user side's IP stack computes checksums): no checksum header or trailer.
+const TInt KTxCh = 3, KTxEv = 2, KTxEp = 2, KRxCh = 6, KRxEv = 3, KRxEp = 10, KModemRxEp = 12;
+const TInt KRxBufs = 32, KTxSlots = 32, KTxSlot = 2048, KIpMax = 1500, KRxPkts = 64, KTxPkts = 32;
+static SRing TxRing, TxEvRing, RxRing, RxEvRing;
+static SDma RxBuf[KRxBufs], TxDma;
+static TUint8 RxOf[256];										// AP_MODEM_RX ring index -> buffer
+static TUint32 TxDone;											// TREs completed on channel 3 (posted = TxRing.iNext)
+static DMutex* DataLock;										// the channels: op 2/3, the teardown, the poll's data part
+static NFastMutex DataInit;
+static TBool DataReady;											// channels allocated and programmed, endpoints set up
+// under CellLock: the state and the packet queues shared with the HAL (NEONET reads and writes, MODEMD starts/stops)
+static NFastMutex CellLock;
+static TBool Started;
+static TUint8 Mux;
+static TUint32 Teardowns, RxPkts, TxPkts, RxDrops, TxDrops;
+static TUint8 RxQ[KRxPkts][KIpMax], TxQ[KTxPkts][KIpMax];
+static TUint16 RxQLen[KRxPkts], TxQLen[KTxPkts];
+static TInt RxQHead, RxQCount, TxQHead, TxQCount;
+static DThread* NotifyThread;									// the one waiting op 10 request (NEONET's)
+static TRequestStatus* NotifyStatus;
+static TBool NotifyDue;											// a packet was queued or the state changed
+
+// ipa_endpoint_program for the two QMAP endpoints, register values as Linux writes them with checksum offload off
+static void DataEndpoints()
+	{
+	const TUint32 tx = 0x70 * KTxEp, rx = 0x70 * KRxEp;
+	R(0x800 + tx) &= ~2u;										// CTRL: no delay
+	R(0x808 + tx) = 0;											// CFG: no checksum offload
+	R(0x80c + tx) = 0;											// NAT bypass
+	R(0x810 + tx) = 0x44;										// HDR: 4 bytes, metadata at offset 0 (the modem's)
+	R(0x814 + tx) = 1;											// HDR_EXT: big endian
+	R(0x820 + tx) = 0;											// MODE: basic
+	R(0x824 + tx) = 0;											// AGGR: bypass
+	R(0x834 + tx) = 0;											// DEAGGR
+	R(0x838 + tx) = 1;											// SRC_UL_DL
+	R(0x83c + tx) = 0x804;										// SEQ: 2 passes skip last uC; DMA parser
+	R(0x840 + tx) = 1 | (KModemRxEp << 1);						// STATUS to the modem's endpoint 12
+	R(0x800 + rx) &= ~1u;										// CTRL: no suspend
+	R(0x808 + rx) = 0;
+	R(0x810 + rx) = 0x002800c4;									// HDR: 4 bytes, mux id at 1, packet length at 2
+	R(0x814 + rx) = 0xb;										// HDR_EXT: big endian, pad field, length incl. padding
+	R(0x818 + rx) = 0xff000000;									// METADATA_MASK: the mux id byte (big endian 0xff)
+	R(0x824 + rx) = 0x2004d1;									// AGGR: generic, 6 KB / 500 us, close on EOF
+	R(0x82c + rx) = 0;											// no HOLB drop
+	R(0x838 + rx) = 1;											// DST_UL_DL_DPL
+	R(0x840 + rx) = 0;											// no status
+	}
+
+// at Ipa_Start: everything set up, the channels left stopped until op 2 (Linux ipa_setup, before the modem boots)
+static TInt DataSetup()
+	{
+	TInt r = A64Mutex_Init(DataLock, DataInit, _L("IpaData"), KMutexOrdGeneral2);
+	if (r == KErrNone)
+		r = DmaAlloc(TxDma, KTxSlots * KTxSlot, 12);
+	for (TInt i = 0; i < KRxBufs && r == KErrNone; ++i)
+		r = DmaAlloc(RxBuf[i], KLanBufSize, 12);
+	if (r == KErrNone && (r = EvRingSetup(KTxEv, TxEvRing, 512)) == KErrNone
+		&& (r = ChannelSetup(KTxCh, TxRing, 512, ETrue, KTxEv, 0x200, 16)) == KErrNone
+		&& (r = EvRingSetup(KRxEv, RxEvRing, 256)) == KErrNone)
+		r = ChannelSetup(KRxCh, RxRing, 256, EFalse, KRxEv, 0x200, 8);
+	if (r == KErrNone)
+		{
+		DataEndpoints();
+		DataReady = ETrue;
+		}
+	return r;
+	}
+
+// complete a taken op 10 request and drop our hold on its thread
+static void NotifyComplete(DThread* aThread, TRequestStatus* aStatus, TInt aReason)
+	{
+	Kern::RequestComplete(aThread, aStatus, aReason);
+	NKern::ThreadEnterCS();
+	aThread->Close(NULL);
+	NKern::ThreadLeaveCS();
+	}
+
+static void Notify()											// complete the op 10 request if something is due
+	{
+	NKern::FMWait(&CellLock);
+	DThread* t = NotifyDue ? NotifyThread : NULL;
+	TRequestStatus* s = NotifyStatus;
+	if (t)
+		NotifyThread = NULL, NotifyStatus = NULL, NotifyDue = EFalse;
+	NKern::FMSignal(&CellLock);
+	if (t)
+		NotifyComplete(t, s, KErrNone);
+	}
+
+// op 10 (aArm): keep the caller's request for Notify; op 11: complete the caller's own with KErrCancel
+static TInt Notice(TBool aArm, DThread* aThread, TRequestStatus* aStatus)
+	{
+	if (aArm)
+		{
+		if (!aStatus)
+			return KErrArgument;
+		NKern::ThreadEnterCS();
+		aThread->Open();
+		NKern::ThreadLeaveCS();
+		NKern::FMWait(&CellLock);
+		DThread* dead = NotifyThread && NotifyThread->iExitType != EExitPending ? NotifyThread : NULL;
+		if (dead)
+			NotifyThread = NULL;								// a restarted NEONET takes over its dead one's wait
+		TBool busy = NotifyThread != NULL;
+		if (!busy)
+			NotifyThread = aThread, NotifyStatus = aStatus, NotifyDue |= RxQCount != 0;
+		NKern::FMSignal(&CellLock);
+		if (dead)
+			{
+			NKern::ThreadEnterCS();
+			dead->Close(NULL);
+			NKern::ThreadLeaveCS();
+			}
+		if (busy)
+			{
+			NKern::ThreadEnterCS();
+			aThread->Close(NULL);
+			NKern::ThreadLeaveCS();
+			return KErrInUse;
+			}
+		Notify();
+		return KErrNone;
+		}
+	NKern::FMWait(&CellLock);
+	TBool mine = NotifyThread == aThread;
+	TRequestStatus* s = NotifyStatus;
+	if (mine)
+		NotifyThread = NULL, NotifyStatus = NULL;
+	NKern::FMSignal(&CellLock);
+	if (mine)
+		NotifyComplete(aThread, s, KErrCancel);
+	return KErrNone;
+	}
+
+static void SetStarted(TBool aStarted, TInt aMux)				// the state op 1 reports; wakes op 10
+	{
+	NKern::FMWait(&CellLock);
+	Started = aStarted;
+	Mux = (TUint8)aMux;
+	if (!aStarted)
+		{
+		RxQCount = 0;
+		TxDrops += TxQCount;
+		TxQCount = 0;
+		}
+	NotifyDue = ETrue;
+	NKern::FMSignal(&CellLock);
+	Notify();
+	}
+
+// one downlink buffer: QMAP frames back to back (no alignment padding between them on AP_MODEM_RX)
+// shortcut: QMAP commands (flow control) are dropped unanswered; answer them if C10b's WDA ever enables them
+static void Deaggregate(const TUint8* aP, TUint32 aLen)
+	{
+	TUint32 off = 0;
+	while (off + 4 <= aLen)
+		{
+		const TUint8* h = aP + off;
+		TUint32 len = (TUint32)h[2] << 8 | h[3], pad = h[0] & 0x3f;
+		NKern::FMWait(&CellLock);
+		if (!len || off + 4 + len > aLen)
+			{
+			++RxDrops;											// a bad frame: the rest of the buffer goes too
+			NKern::FMSignal(&CellLock);
+			break;
+			}
+		if (h[0] & 0x80)
+			{}													// a QMAP command
+		else if (h[1] != Mux || len <= pad || len - pad > (TUint32)KIpMax || RxQCount == KRxPkts)
+			++RxDrops;
+		else
+			{
+			TInt slot = (RxQHead + RxQCount++) % KRxPkts;
+			memcpy(RxQ[slot], h + 4, len - pad);
+			RxQLen[slot] = (TUint16)(len - pad);
+			++RxPkts;
+			NotifyDue = ETrue;
+			}
+		NKern::FMSignal(&CellLock);
+		off += 4 + len;
+		}
+	}
+
+static void RxEvent(const TUint8* aEvent)						// a filled AP_MODEM_RX buffer: split it, post it again
+	{
+	TUint32 xfer, len = 0;
+	memcpy(&xfer, aEvent, 4);
+	memcpy(&len, aEvent + 8, 2);
+	TInt buf = RxOf[(xfer - (TUint32)RxRing.iMem.iPhys) / 16 % RxRing.iCount];
+	// QMAP frames start at any byte: parsed in cached RAM, as the uncached buffer faults on a misaligned load
+	// (C10e, Pixel: an ldrh of a frame's length at an odd address); copied whole in 16-byte steps from its aligned start
+	static TUint8 copy[KLanBufSize] __attribute__((aligned(16)));
+	if (len <= KLanBufSize)
+		{
+		memcpy(copy, RxBuf[buf].iLin, (len + 15) & ~15u);
+		Deaggregate(copy, len);
+		}
+	RxOf[RxRing.iNext % RxRing.iCount] = (TUint8)buf;
+	RxPost(RxRing, RxBuf[buf].iPhys);
+	}
+
+// the poll's data part: TX completions, downlink buffers, queued uplink packets
+// shortcut: uplink waits for the next 1 ms poll and nothing is interrupt driven; IRQs come with power management (C12)
+static void DataPoll()
+	{
+	if (!DataLock)
+		return;
+	NKern::ThreadEnterCS();
+	Kern::MutexWait(*DataLock);
+	if (Started)
+		{
+		TxDone += EvDrain(KTxEv, TxEvRing);
+		TUint32 rx = RxRing.iNext, tx = TxRing.iNext;
+		Dsb();													// the events before the buffers they describe
+		EvDrain(KRxEv, RxEvRing, NULL, RxEvent);
+		if (RxRing.iNext != rx)
+			{
+			Dsb();
+			G(EChDoorbell + 8 * KRxCh) = RingAddr(RxRing, RxRing.iNext);
+			}
+		for (;;)
+			{
+			TUint8* slot = TxDma.iLin + KTxSlot * (TxRing.iNext % KTxSlots);
+			NKern::FMWait(&CellLock);
+			TInt n = TxRing.iNext - TxDone < (TUint32)KTxSlots && TxQCount ? TxQLen[TxQHead] : 0;
+			if (n)
+				{
+				slot[0] = 0;									// data, no padding
+				slot[1] = Mux;
+				slot[2] = (TUint8)(n >> 8);
+				slot[3] = (TUint8)n;
+				memcpy(slot + 4, TxQ[TxQHead], n);
+				TxQHead = (TxQHead + 1) % KTxPkts;
+				--TxQCount;
+				++TxPkts;
+				}
+			NKern::FMSignal(&CellLock);
+			if (!n)
+				break;
+			TUint8* tre = TxRing.iMem.iLin + 16 * (TxRing.iNext % TxRing.iCount);
+			Put64(tre, TxDma.iPhys + KTxSlot * (TxRing.iNext % KTxSlots));
+			Put16(tre + 8, (TUint16)(n + 4));
+			Put16(tre + 10, 0);
+			Put32(tre + 12, 0x00020200);						// XFER + IEOT
+			++TxRing.iNext;
+			}
+		if (TxRing.iNext != tx)
+			{
+			Dsb();
+			G(EChDoorbell + 8 * KTxCh) = RingAddr(TxRing, TxRing.iNext);
+			}
+		}
+	Kern::MutexSignal(*DataLock);
+	NKern::ThreadLeaveCS();
+	Notify();
+	}
+
+// op 2 (DataLock held): start both channels and post the downlink buffers (Linux ipa_open)
+static TInt DataStart(TInt aMux)
+	{
+	if (Started)
+		return Mux == aMux ? KErrNone : KErrInUse;
+	TInt r = ChannelStart(KTxCh);
+	if (r == KErrNone)
+		r = ChannelStart(KRxCh);
+	if (r != KErrNone)
+		return r;
+	static TBool posted;										// once: a stop keeps them posted (no reset)
+	for (TInt i = 0; !posted && i < KRxBufs; ++i)
+		{
+		RxOf[RxRing.iNext % RxRing.iCount] = (TUint8)i;
+		RxPost(RxRing, RxBuf[i].iPhys);
+		}
+	posted = ETrue;
+	Dsb();
+	G(EChDoorbell + 8 * KRxCh) = RingAddr(RxRing, RxRing.iNext);
+	SetStarted(ETrue, aMux);
+	Kern::Printf("[ipa] data started, mux id %d", aMux);
+	return KErrNone;
+	}
+
+// op 3, a failed op 2 and the teardown (DataLock held): stop both channels, drop what is queued. Only stopped, as
+// Linux's ipa_endpoint_disable_one: the rings, their posted buffers and pending events carry over to the next start.
+// A RESET here (with the rings starting over at 0) left IPA never filling AP_MODEM_RX again on v3.5.1 (C10e, Pixel)
+static void DataStop()
+	{
+	TBool running = State(G(ChReg(KRxCh, EChCntxt0))) == 2;
+	SetStarted(EFalse, 0);
+	for (TInt i = 0; i < 100 && TxDone != TxRing.iNext; ++i)	// the uplink in flight, 10 ms at most (quiesce)
+		{
+		TxDone += EvDrain(KTxEv, TxEvRing);
+		Kern::NanoWait(100000);
+		}
+	if (running)												// v3.5.1: no RX stop with an aggregation frame open
+		{														// (ipa_endpoint_suspend_aggr); closed while buffers
+		R(0x1ec) = 1u << KRxEp;									// are still posted, it lands in one and is dropped
+		for (TInt i = 0; i < 30 && (R(0x10c) & (1u << KRxEp)); ++i)
+			Kern::NanoWait(100000);
+		if (R(0x10c) & (1u << KRxEp))
+			Kern::Printf("[ipa] endpoint %d still aggregating at its stop", KRxEp);
+		}
+	ChannelStop(KTxCh);
+	ChannelStop(KRxCh);
+	}
+
+static void ModemPause(TBool aOn)	// Linux ipa_endpoint_modem_pause_all: DELAY the modem's TX 3 and 6, SUSPEND its RX 12
+	{
+	static const TUint8 KModemTx[] = { 3, 6 };
+	for (TUint i = 0; i < sizeof(KModemTx); ++i)
+		{
+		TUint32 o = 0x800 + 0x70 * KModemTx[i];
+		R(o) = aOn ? R(o) | 2u : R(o) & ~2u;
+		}
+	TUint32 o = 0x800 + 0x70 * KModemRxEp;
+	TBool was = R(o) & 1;
+	R(o) = aOn ? R(o) | 1u : R(o) & ~1u;
+	if (aOn && !was && (R(0x10c) & (1u << KModemRxEp)))		// suspended with a frame open: close it
+		R(0x1ec) = 1u << KModemRxEp;
+	}
+
+// Before a modem stop (qcom_telhal.cpp's stop DFC), as Linux's ipa_modem_crashed at QCOM_SSR_BEFORE_SHUTDOWN: pause
+// the modem's endpoints, its RX endpoint dropping at once (HOLB), every route and filter slot back to the zero rule,
+// the hash caches flushed, its TX endpoints' status off (the exception reset) behind a full pipeline clear, unpause,
+// our data channels stopped and reset, the modem's SRAM zeroed. The next modem generation re-arms with op 2.
+// shortcut: the pipeline clear waits for its REGISTER_WRITE only, not Linux's tagged status packet on LAN_RX
+void Ipa_ModemDown()
+	{
+	if (!Ready)
+		return;
+	NKern::ThreadEnterCS();
+	if (DataLock)
+		Kern::MutexWait(*DataLock);
+	ModemPause(ETrue);
+	const TUint32 hol = 0x70 * KModemRxEp;
+	R(0x82c + hol) = 0;											// HOL_BLOCK_EN off, timer 0, on again
+	R(0x830 + hol) = 0;
+	R(0x82c + hol) = 1;
+	TInt r = Tables();											// the AP uses none: all of them = the modem's
+	SCmd c[4] = { RegWrite(0x90, 0x1111, 0x1111, EFalse), RegWrite(0x840 + 0x70 * 3, 0, ~0u, EFalse),
+		RegWrite(0x840 + 0x70 * 6, 0, ~0u, EFalse), RegWrite(0, 0, 0, ETrue) };
+	TInt r2 = Command(c, 4);
+	ModemPause(EFalse);
+	if (DataReady)
+		DataStop();
+	SCmd z[3] = { DmaZero(0x688, 0x140), DmaZero(0x7d0, 0x200), DmaZero(0xbd8, 0x1024) };
+	TInt r3 = Command(z, 3);
+	NKern::FMWait(&CellLock);
+	TUint32 n = ++Teardowns;
+	NKern::FMSignal(&CellLock);
+	if (DataLock)
+		Kern::MutexSignal(*DataLock);
+	NKern::ThreadLeaveCS();
+	Kern::Printf("[ipa] modem teardown %d: tables %d, exception reset %d, modem SRAM %d", n, r, r2, r3);
+	}
+
+// HAL CellLink (0x4e2b; a64_variant.cpp checks ReadDeviceData + WriteDeviceData, as WlanLink): a1 = the op.
+//   1 state: a2 = TDes8* (max length >= 4; up to 24 bytes written) -> {u8 endpoints ready (IPA runs and AP_MODEM_TX/RX
+//     are set up), u8 started, u8 mux id (op 2's, 0 when stopped), u8 layout version 1, le32 teardowns (modem stops
+//     torn down: a change means a new modem generation, re-arm with op 2), le32 rx packets, le32 tx packets, le32 rx
+//     dropped (queue full, too big, wrong mux id, bad frame), le32 tx dropped (refused as full or dropped at a stop)}
+//   2 start: a2 = the mux id itself (an integer 1..254, the one MODEMD bound with WDS), not a pointer. KErrNone also
+//     when already started with that id, KErrInUse with another
+//   3 stop: no argument; the channels stop and reset, the queues empty
+//   8 read: a2 = TDes8* -> the next downlink IP packet (IPv4 or IPv6, no QMAP header); KErrNotReady if none
+//   9 write: a2 = TDesC8* = one IPv4/IPv6 packet of 20..1500 bytes; KErrNotReady unless started, KErrOverflow if
+//     the queue (32) is full
+//   10 wait: a2 = TRequestStatus*, completed (KErrNone) once a packet is queued or the state changes, at once if a
+//     packet waits; one request at a time (KErrInUse); 11 completes the caller's op 10 request with KErrCancel
+// Everything but op 1 is KErrNotReady until the endpoints are ready. MODEMD calls 1-3, NEONET 1 and 8-11.
+TInt Ipa_CellLinkHal(TAny* a1, TAny* a2)
+	{
+	TInt op = (TInt)(TLinAddr)a1;
+	DThread* t = &Kern::CurrentThread();
+	if (op == 1)
+		{
+		TUint8 b[24];
+		NKern::FMWait(&CellLock);
+		b[0] = (TUint8)DataReady;
+		b[1] = (TUint8)Started;
+		b[2] = Mux;
+		b[3] = 1;
+		TUint32 w[5] = { Teardowns, RxPkts, TxPkts, RxDrops, TxDrops };
+		NKern::FMSignal(&CellLock);
+		memcpy(b + 4, w, sizeof(w));
+		TInt max = Kern::ThreadGetDesMaxLength(t, a2);
+		if (max < 4)
+			return KErrArgument;
+		return Kern::ThreadDesWrite(t, a2, TPtrC8(b, Min(max, (TInt)sizeof(b))), 0, KChunkShiftBy0, NULL);
+		}
+	if (!DataReady)
+		return KErrNotReady;
+	if (op == 10 || op == 11)
+		return Notice(op == 10, t, (TRequestStatus*)a2);
+	if (op == 2 || op == 3)
+		{
+		TInt mux = (TInt)(TLinAddr)a2;
+		if (op == 2 && (mux < 1 || mux > 254))
+			return KErrArgument;
+		NKern::ThreadEnterCS();
+		Kern::MutexWait(*DataLock);
+		TInt r = KErrNone;
+		if (op == 2 && (r = DataStart(mux)) != KErrNone && r != KErrInUse)
+			DataStop();
+		else if (op == 3)
+			DataStop();
+		Kern::MutexSignal(*DataLock);
+		NKern::ThreadLeaveCS();
+		return r;
+		}
+	if (op != 8 && op != 9)
+		return KErrArgument;
+	NKern::ThreadEnterCS();
+	TUint8* buf = (TUint8*)Kern::Alloc(KIpMax);					// not on the caller's small supervisor stack
+	NKern::ThreadLeaveCS();
+	if (!buf)
+		return KErrNoMemory;
+	TInt r = KErrNone, n = 0;
+	if (op == 8)
+		{
+		NKern::FMWait(&CellLock);
+		if (RxQCount)
+			{
+			n = RxQLen[RxQHead];
+			memcpy(buf, RxQ[RxQHead], n);
+			RxQHead = (RxQHead + 1) % KRxPkts;
+			--RxQCount;
+			}
+		NKern::FMSignal(&CellLock);
+		r = !n ? KErrNotReady : Kern::ThreadDesWrite(t, a2, TPtrC8(buf, n), 0, KChunkShiftBy0, NULL);
+		}
+	else
+		{
+		n = a2 ? Kern::ThreadGetDesLength(t, a2) : 0;
+		TPtr8 des(buf, KIpMax);
+		if (n < 20 || n > KIpMax || Kern::ThreadDesRead(t, a2, des, 0, KChunkShiftBy0) != KErrNone ||
+			(buf[0] >> 4 != 4 && buf[0] >> 4 != 6))
+			r = KErrArgument;
+		else
+			{
+			NKern::FMWait(&CellLock);
+			if (!Started)
+				r = KErrNotReady;
+			else if (TxQCount == KTxPkts)
+				{
+				r = KErrOverflow;
+				++TxDrops;
+				}
+			else
+				{
+				TInt slot = (TxQHead + TxQCount++) % KTxPkts;
+				memcpy(TxQ[slot], buf, n);
+				TxQLen[slot] = (TUint16)n;
+				}
+			NKern::FMSignal(&CellLock);
+			}
+		}
+	NKern::ThreadEnterCS();
+	Kern::Free(buf);
+	NKern::ThreadLeaveCS();
+	return r;
+	}
+
 // ---- the 1 ms poll: LAN_RX recycled, the modem's clock query answered
 static TDynamicDfcQue* PollQ;
 static void PollFn(TAny*);
@@ -409,6 +937,7 @@ static void PollFn(TAny*)
 		Dsb();
 		G(EChDoorbell + 8 * KLanCh) = RingAddr(LanRing, LanRing.iNext);
 		}
+	DataPoll();
 	// The modem's clock query: its "ipa" bit 0. After a modem restart the new boot sets it to 1 again, the value the
 	// old one left, which SMP2P's stale filter hides (no answer, and the modem asserted "ipa_hwp_init ... didnt rx
 	// any ind frm HWP" 2 s after every restart, 2026-11-21): read it unfiltered once this boot reported ready.
@@ -514,17 +1043,7 @@ TInt Ipa_Start()
 		return r;
 	R(0x1e8) = 0x7d0;											// LOCAL_PKT_PROC_CNTXT
 	Step = 10;
-	// ipa_table_setup: routes (15 x the zero rule) and filters (bitmap + 3 endpoints), unused filter tails zeroed
-	SCmd tbl[8];
-	tbl[0] = TableInit(0x7, Table.iPhys + 0x10, 0x78, 0x488, 0x508);
-	tbl[1] = TableInit(0x8, Table.iPhys + 0x10, 0x78, 0x588, 0x608);
-	tbl[2] = TableInit(0x3, Table.iPhys + 0x08, 0x20, 0x288, 0x308);
-	tbl[3] = DmaZero(0x328, 0x58);
-	tbl[4] = DmaZero(0x2a8, 0x58);
-	tbl[5] = TableInit(0x4, Table.iPhys + 0x08, 0x20, 0x388, 0x408);
-	tbl[6] = DmaZero(0x428, 0x58);
-	tbl[7] = DmaZero(0x3a8, 0x58);
-	if ((r = Command(tbl, 8)) != KErrNone)
+	if ((r = Tables()) != KErrNone)
 		return r;
 	Step = 11;
 	if ((r = ChannelStart(KLanCh)) != KErrNone)
@@ -541,6 +1060,8 @@ TInt Ipa_Start()
 	Dsb();
 	G(EChDoorbell + 8 * KLanCh) = RingAddr(LanRing, LanRing.iNext);
 	R(0x48) = 0x01120052;										// ROUTE: default to LAN_RX (endpoint 9)
+	r = DataSetup();											// a failure leaves IPA up for the modem, no data
+	Kern::Printf("[ipa] data endpoints -> %d", r);
 	Step = 12;
 	if (!PollQ && (r = Kern::DynamicDfcQCreate(PollQ, 25, _L8("IpaPoll"))) != KErrNone)
 		return r;
@@ -570,9 +1091,14 @@ TInt Ipa_Status(TUint32& aGsiStatus)
 void Ipa_Report(void (*aSay)(const char*, ...))
 	{
 	aSay("ipa: step %d ready %d; LAN_RX events %d, clock queries %d", Step, Ready, LanEvents, Queries);
+	aSay("ipa data: ready %d started %d mux %d teardowns %d; rx %d tx %d, dropped rx %d tx %d", DataReady, Started, Mux,
+		Teardowns, RxPkts, TxPkts, RxDrops, TxDrops);
 	if (Loaded)
 		aSay("ipa: GSI error log %08x, ch4 %08x ch5 %08x ev0 %08x ev1 %08x", G(EErrorLog), G(ChReg(4, EChCntxt0)),
 			G(ChReg(5, EChCntxt0)), G(ChReg(0, EEvCntxt0)), G(ChReg(1, EEvCntxt0)));
+	if (Loaded && DataReady)
+		aSay("ipa: ch3 %08x ch6 %08x ev2 %08x ev3 %08x", G(ChReg(KTxCh, EChCntxt0)), G(ChReg(KRxCh, EChCntxt0)),
+			G(ChReg(KTxEv, EEvCntxt0)), G(ChReg(KRxEv, EEvCntxt0)));
 	TUint32 fsr = 0, fsynr = 0;
 	TUint64 far = 0;
 	if (Smmu_Fault(fsr, far, fsynr) == KErrNone)
@@ -583,12 +1109,13 @@ static TA64DevState IpaStatus(TDes8& aDetail)
 	{
 	if (Ready)
 		{
-		A64Device_Format(aDetail, "running, no data endpoints yet; LAN_RX events %d, clock queries %d", LanEvents, Queries);
-		return EA64DevPartial;
+		A64Device_Format(aDetail, "running; data %s, mux %d, rx %d tx %d; clock queries %d",
+			!DataReady ? "unavailable" : Started ? "started" : "ready", Mux, RxPkts, TxPkts, Queries);
+		return EA64DevPartial;							// polled
 		}
 	if (!Step)
 		{
-		A64Device_Format(aDetail, "not started (MODEMD starts it)");
+		A64Device_Format(aDetail, "not started (HWHUB starts it)");
 		return EA64DevOff;
 		}
 	A64Device_Format(aDetail, "stopped at step %d of 12", Step);	// Ipa_Start runs inside one HAL call

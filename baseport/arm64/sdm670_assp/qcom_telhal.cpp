@@ -12,7 +12,7 @@
 //   0x4e12 RmtfsMem    a1 = SIo { op 0 info (b = phys, len = size out), 1 read, 2 write; offset; len; buf }: the
 //                      rmtfs carve-out the modem reads its EFS through (DTB rmtfs-mem@fc201000, VMID 15)
 //   0x4e13 IpaStart    a1 = SIo { .mdt length; 0; image length; image }: IPA's GSI firmware; the kernel brings IPA up
-//                      (qcom_ipa.cpp: power, PAS 15, SMMU, config, GSI). MODEMD calls it before it boots the modem
+//                      (qcom_ipa.cpp: power, PAS 15, SMMU, config, GSI). HWHUB calls it before it boots the modem
 //   0x4e14 AdspLoad    a1 = SIo { op | segment << 8; offset; len; buf }: the ADSP's firmware through TrustZone PAS 1
 //                      (qcom_adsp.cpp): op 0 = the .mdt (QMP, SMP2P, init_image), 1 = len bytes of program header
 //                      `segment` at `offset`, 2 = done (auth_and_reset, then ready/GLINK on the ADSP's thread)
@@ -39,6 +39,8 @@
 //                      0x4e27 Haptic SIo{a = ms 0..2000, b = amplitude 0..127}; zero stops, a timer bounds each pulse.
 //   0x4e28 QrtrTrySend  as 0x4e0f QrtrSend, one attempt and no waiting: KErrNotReady (no fitting modem intent, one is
 //                      asked for) or KErrOverflow (FIFO full) leave the packet with the caller (HWHUB's TFTP window)
+//   0x4e2b CellLink    mobile data (C10a): not here but in a64_variant.cpp -> qcom_ipa.cpp Ipa_CellLinkHal, with
+//                      WlanLink's capabilities; a modem stop (0x4e24) tears IPA's modem side down first (Ipa_ModemDown)
 // The receive paths are polled by the daemon; messages wait in a 64 KB ring per channel filled by the GLINK thread.
 // shortcut: HAL polling, not an LDD with async notification; that comes with power management (C12).
 #include <kernel/kern_priv.h>
@@ -65,7 +67,7 @@ __attribute__((weak)) TInt A64Audio_Control(TInt, TInt) { return KErrNotSupporte
 
 enum { EBoot = 0x4e0d, EState, EQrtrSend, EQrtrRecv, EPartRead, ERmtfsMem, EIpaStart, EAdspLoad, EAdspState, EChanSend,
 	EChanRecv, EAudio, EFwRead = 0x4e1b, EWlanMsa, EWlanStart, EPrng = 0x4e23, ERprocStop, ERprocState, EAudioMem,
-	EHaptic, EQrtrTrySend };
+	EHaptic, EQrtrTrySend };									// 0x4e2b is CellLink (a64_variant.cpp -> qcom_ipa.cpp)
 struct SIo { TUint32 iA, iB, iLen, iBuf; };
 const TInt KMaxMsg = 0x2000, KChunk = 0x10000;
 const TUint32 KRmtfsPhys = 0xfc201000, KRmtfsSize = 0x200000;
@@ -619,7 +621,10 @@ static void StopDfcFn(TAny*)
 	// MODEMD has stopped sending before requesting this. Both operations wait for their existing boot DFC
 	// to finish; an unresponsive processor never authorizes memory reuse or another firmware load.
 	if (mask & 1)
+		{
+		Ipa_ModemDown();								// as Linux at QCOM_SSR_BEFORE_SHUTDOWN (ipa_modem_crashed)
 		r = StopProcessor(1, started);
+		}
 	if (r == KErrNone && (mask & 1))
 		{
 		ResetRings(0, 1);
@@ -836,8 +841,8 @@ TInt A64Tel_Hal(TInt aFunction, TAny* a1, TAny* a2)
 		kumemget(k, (const TAny*)io.iBuf, io.iLen);
 		TInt r = Ipa_SetFirmware(k, io.iLen, io.iA);
 		if (r == KErrNone)
-			r = Ipa_Start();	// before MODEMD boots the modem, as Linux; on failure MODEMD stays voice-only
-		Kern::Printf("[ipa] start from MODEMD -> %d", r);
+			r = Ipa_Start();	// before HWHUB boots the modem, as Linux; on failure the modem stays voice-only
+		Kern::Printf("[ipa] start from HWHUB -> %d", r);
 		NKern::ThreadEnterCS();
 		Kern::Free(k);
 		NKern::ThreadLeaveCS();

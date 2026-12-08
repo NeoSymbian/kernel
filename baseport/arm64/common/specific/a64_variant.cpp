@@ -65,7 +65,7 @@ public:
 enum { ENeoHalLogRead = 0x4e00, ENeoHalLastLogRead, ENeoHalConsoleSet, ENeoHalConsoleGet, ENeoHalUsbDebugSet,
 	ENeoHalUsbDebugGet, ENeoHalBootOk = 0x4e06,
 	ENeoHalSlotInfo = 0x4e09, ENeoHalBuildInfo = 0x4e0a, ENeoHalPower = 0x4e0b, ENeoHalRtcRead = 0x4e0c, ENeoHalDeviceList = 0x4e19, ENeoHalBatteryRead = 0x4e1a, ENeoHalWlanScan = 0x4e1e, ENeoHalWlanLink = 0x4e1f,
-	ENeoHalCpuBoost = 0x4e29 };
+	ENeoHalCpuBoost = 0x4e29, ENeoHalCellLink = 0x4e2b };
 //   ENeoHalPower       a1 = 0 restart, 1 restart to fastboot, 2 power off (PowerMgmt). Returns only on a failure; the
 //                      caller finalises the drives first (neoui's Power menu)
 //   ENeoHalRtcRead     a1 = TUint32* -> the PMIC RTC's raw seconds; KErrNotSupported without one (QEMU)
@@ -84,6 +84,9 @@ __attribute__((weak)) TInt Wcn3990_ScanHal(TAny*, TAny*) { return KErrNotSupport
 // ENeoHalWlanLink: a1 = op, a2 = TDes8*: join a network, its state, EAPOL frames both ways, keys (Wi-Fi W4; Read+Write
 // DeviceData)
 __attribute__((weak)) TInt Wcn3990_LinkHal(TAny*, TAny*) { return KErrNotSupported; }
+// ENeoHalCellLink: a1 = op, a2 = its argument: mobile data through IPA, IP packets both ways, MODEMD's start/stop (C10a;
+// the ops at qcom_ipa.cpp Ipa_CellLinkHal; Read+WriteDeviceData, as WlanLink). KErrNotSupported without IPA (QEMU)
+__attribute__((weak)) TInt Ipa_CellLinkHal(TAny*, TAny*) { return KErrNotSupported; }
 void A64_RebootNormal();									// a64_reboot.cpp (weak QEMU defaults: a64_dbgmon.cpp)
 void A64_RebootToFastboot();
 TInt A64_PowerOff();
@@ -186,7 +189,7 @@ TInt DA64Variant::VariantHal(TInt aFunction, TAny* a1, TAny* a2)
 		}
 	case 0x4e0d: case 0x4e0e: case 0x4e0f: case 0x4e10: case 0x4e11: case 0x4e12: case 0x4e13:
 	case 0x4e14: case 0x4e15: case 0x4e16: case 0x4e17: case 0x4e18: case 0x4e1b: case 0x4e1c: case 0x4e1d:
-	case 0x4e23: case 0x4e24: case 0x4e25: case 0x4e26: case 0x4e27: case 0x4e28: case 0x4e2a:	// Prng; C7: RprocStop/State, AudioMem, Haptic; QrtrTrySend; SlimStart (OP12c; 0x4e29 is CpuBoost)
+	case 0x4e23: case 0x4e24: case 0x4e25: case 0x4e26: case 0x4e27: case 0x4e28: case 0x4e2a:	// Prng; C7: RprocStop/State, AudioMem, Haptic; QrtrTrySend; SlimStart (OP12c; 0x4e29 is CpuBoost, 0x4e2b CellLink)
 		return A64Tel_Hal(aFunction, a1, a2);
 	case ENeoHalWlanScan:
 		if (!Kern::CurrentThreadHasCapability(ECapabilityReadDeviceData, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian Wi-Fi")))
@@ -197,6 +200,11 @@ TInt DA64Variant::VariantHal(TInt aFunction, TAny* a1, TAny* a2)
 			!Kern::CurrentThreadHasCapability(ECapabilityWriteDeviceData, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian Wi-Fi")))
 			return KErrPermissionDenied;
 		return Wcn3990_LinkHal(a1, a2);
+	case ENeoHalCellLink:
+		if (!Kern::CurrentThreadHasCapability(ECapabilityReadDeviceData, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian cellular data")) ||
+			!Kern::CurrentThreadHasCapability(ECapabilityWriteDeviceData, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian cellular data")))
+			return KErrPermissionDenied;
+		return Ipa_CellLinkHal(a1, a2);
 	case ENeoHalBatteryRead:
 		if (!Kern::CurrentThreadHasCapability(ECapabilityReadDeviceData, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian battery")))
 			return KErrPermissionDenied;

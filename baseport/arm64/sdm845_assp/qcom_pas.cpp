@@ -3,7 +3,7 @@
 // qcom_pas.cpp -- TrustZone's peripheral authentication service (PAS): the firmware's metadata to TZ (init_image),
 // the carve-out declared (mem_setup, for relocatable images), the segments copied in, then auth_and_reset. Used for
 // IPA's GSI firmware (telephony C5b, PAS 15, one image in memory) and the ADSP (C6, PAS 1, 17 MB streamed segment
-// by segment from MODEMD: Pas_Begin, Pas_Segment..., Pas_End).
+// by segment from HWHUB: Pas_Begin, Pas_Segment..., Pas_End).
 // Written from the sequence in Linux drivers/soc/qcom/mdt_loader.c (__qcom_mdt_load) and qcom_scm.c (the PIL calls:
 // SCM service 2, init_image 1, mem_setup 2, auth_and_reset 5, is_supported 7).
 #include <kernel/kern_priv.h>
@@ -50,10 +50,10 @@ static TInt Pil(TUint aCmd, TUint32 aArgInfo, const TUint64* aArgs, TInt aCount,
 	return r;
 	}
 
-// one load at a time (IPA at MODEMD's start, the ADSP later): the program headers and where the image goes
+// one load at a time (IPA at HWHUB's start, the ADSP later): the program headers and where the image goes
 static struct
 	{
-	volatile TUint32 iBusy;								// claimed atomically: IPA (MODEMD) and the ADSP (HWHUB) load on two CPUs
+	volatile TUint32 iBusy;								// claimed atomically: IPA and the ADSP (both HWHUB's) may load on two CPUs
 	TUint32 iPas, iBase, iPhys, iSize, iPhnum;
 	SPhdr iPh[32];
 	} L;

@@ -63,7 +63,7 @@ static TInt Fail(TInt aErr, const char* aWhat)
 static TInt Branch(volatile TUint32& aCbcr, const char* aName)	// enable, then CLK_OFF clear
 	{
 	aCbcr |= 1;
-	if (Wait(aCbcr, KClkOff, EFalse))
+	if ((aCbcr & KHwCtrl) || Wait(aCbcr, KClkOff, EFalse))		// HW-gated: CLK_OFF means idle (Linux skips the check)
 		return KErrNone;
 	Kern::Printf("[venus] clock %s stays off (cbcr %08x)", aName, (TUint32)aCbcr);
 	return KErrTimedOut;

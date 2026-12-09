@@ -14,10 +14,11 @@
 //   mss [boot]            boot the modem (on its own thread; progress in the log); the boot's step and RMB registers
 //   ipa [clock|start]     GSI_STATUS once powered; clock: the RPMh IPA clock only; start: clock + the GSI firmware
 //                         MODEMD handed over (HAL 0x4e13) through PAS 15
-//   smmu [probe]          the apps SMMU (MMU-500 at 0x15000000), read only: global config, and the stream matches for
-//                         IPA's stream ids 0x720/0x722 with their context banks (telephony C5b I0); probe: can we
-//                         write it under the hypervisor? a pattern into the last SMR with VALID clear (no effect on
-//                         matching), read back, then cleared again
+//   smmu [probe|all]      the apps SMMU (MMU-500 at 0x15000000), read only: global config, and the stream matches for
+//                         IPA's stream ids 0x720/0x722 and Venus's 0x10a0/0x10a8/0x10b0 (VN3) with their context
+//                         banks (telephony C5b I0); all: every valid match; probe: can we write it under the
+//                         hypervisor? a pattern into the last SMR with VALID clear (no effect on matching), read
+//                         back, then cleared again
 #include <kernel/kern_priv.h>
 #include <sha256.h>
 #include "board.h"
@@ -120,8 +121,9 @@ static void Fw(TInt aArgc, const TPtrC8* aArg)
 	}
 
 // ---- smmu: read only (Arm SMMUv2 / MMU-500 register layout: GR0 at 0, GR1 one page up, context banks in the
-// upper half). Which of IPA's streams match, and whether unmatched streams fault (sCR0.USFCFG).
-static void Smmu(TBool aProbe)
+// upper half). Which of IPA's and Venus's streams match, and whether unmatched streams fault (sCR0.USFCFG).
+static TBool Covers(TUint32 aId, TUint32 aMask, TUint32 aStream) { return !((aId ^ aStream) & ~aMask & 0x7fff); }
+static void Smmu(TBool aProbe, TBool aAll)
 	{
 	const TUint32 KSmmu = 0x15000000;
 	volatile TUint32* g = (volatile TUint32*)A64_Io(KSmmu);
@@ -138,8 +140,9 @@ static void Smmu(TBool aProbe)
 			continue;
 		++valid;
 		TUint32 id = smr & 0x7fff, mask = (smr >> 16) & 0x7fff, s2cr = g[(0xc00 + 4 * n) / 4];
-		TBool ipa = !((id ^ 0x720) & ~mask & 0x7fff) || !((id ^ 0x722) & ~mask & 0x7fff);
-		if (!ipa)
+		TBool ours = Covers(id, mask, 0x720) || Covers(id, mask, 0x722) || Covers(id, mask, 0x10a0) ||
+			Covers(id, mask, 0x10a8) || Covers(id, mask, 0x10b0);
+		if (!ours && !aAll)
 			continue;
 		TInt cb = s2cr & 0xff;
 		volatile TUint32* c = (volatile TUint32*)A64_Io(KSmmu + numpage * page + cb * page);
@@ -147,7 +150,7 @@ static void Smmu(TBool aProbe)
 			n, id, mask, s2cr, (s2cr >> 16) & 3, cb, ((volatile TUint32*)A64_Io(KSmmu + page))[cb], c[0], c[0x24 / 4],
 			c[0x20 / 4], c[0x30 / 4]);
 		}
-	A64Mon_Say("smmu: %d valid SMRs; none above means IPA's streams are unmatched", valid);
+	A64Mon_Say("smmu: %d valid SMRs; none above means IPA's and Venus's streams are unmatched", valid);
 	if (!aProbe)
 		return;
 	TInt last = smrs - 1;
@@ -224,7 +227,7 @@ void A64Tel_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		}
 	if (Eq(aArg[0], "smmu"))
 		{
-		Smmu(aArgc >= 2 && Eq(aArg[1], "probe"));
+		Smmu(aArgc >= 2 && Eq(aArg[1], "probe"), aArgc >= 2 && Eq(aArg[1], "all"));
 		return;
 		}
 	if (Eq(aArg[0], "scm"))

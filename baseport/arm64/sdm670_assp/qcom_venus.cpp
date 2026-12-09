@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // qcom_venus.cpp -- Venus, the video codec (DTB video-codec@aa00000 "qcom,sdm845-venus-v2", docs hardware/venus.md
-// VN1-VN2): its power (bandwidth votes, GCC branches, the VIDEO_CC GDSCs and clocks) and its firmware, loaded by
-// TrustZone (PAS 9) into the venus carve-out 0x94800000 + 5 MB. Nothing here runs at boot: the user side starts it
-// through HAL 0x4e2c (VENUSD.EXE, NeoSymbian/neohw), so a failure can't stop the phone booting.
+// VN1-VN4): its power (bandwidth votes, GCC branches, the VIDEO_CC GDSCs and clocks) and its firmware, loaded by
+// TrustZone (PAS 9) into the venus carve-out 0x94800000 + 5 MB (VN1-VN2); its SMMU context and DMA buffers (VN3-VN4:
+// shared chunks, physically contiguous, mapped at IOVAs in 0x80000000-0xdfffffff), its interrupt (SPI 174) and its
+// registers for the HFI driver in user space. Nothing here runs at boot: the user side starts it through HAL 0x4e2c
+// (VENUSD.EXE, NeoSymbian/neohw), so a failure can't stop the phone booting.
 // Facts (offsets, order, values) from Linux drivers/clk/qcom/videocc-sdm845.c, gdsc.c, gcc-sdm845.c,
 // drivers/media/platform/qcom/venus/{core.c,firmware.c,pm_helpers.c,hfi_venus_io.h} and the sdm670 interconnect
 // data; the code is ours.
@@ -11,13 +13,18 @@
 // 100-533 MHz) comes with decoding (VN5).
 // shortcut: no CX rail vote; the CPUs' and display's keep CX above Venus's LOW_SVS at 100 MHz. Add one with VN5.
 #include <kernel/kern_priv.h>
+#include <kernel/cache.h>
 #include <platform.h>
 #include "board.h"
 #include "qcom_rpmh.h"
 #include "qcom_scm.h"
 #include "qcom_pas.h"
 #include "qcom_venus.h"
+#include "qcom_smmu.h"
 #include "a64_device.h"
+#include "a64_dbgmon.h"
+#include "a64_mutex.h"
+#include "a64_platform.h"
 
 const TUint32 KGcc = 0x00100000, KVideoCc = 0x0ab00000, KVenus = 0x0aa00000;
 const TUint32 KVenusPhys = 0x94800000, KVenusSize = 0x00500000;	// DTB venus@94800000, no-map
@@ -27,8 +34,16 @@ enum { EVenusGdsc = 0x814, EVcodec0Gdsc = 0x874, EVenusRcg = 0x7f0, ECtlCore = 0
 	EVcodec0Core = 0x890, EVcodec0Axi = 0x930 };
 // GCC: video AHB and XO (Linux keeps both always on), video AXI (a voted branch: no reliable status)
 enum { EGccVideoAhb = 0xb004, EGccVideoAxi = 0xb01c, EGccVideoXo = 0xb028 };
-// Venus registers: the wrapper's version and CPU status, the firmware's control status
-enum { EWrapperHwVersion = 0xe0000, EWrapperCpuStatus = 0xe2014, ECtrlStatus = 0xd204c };
+// Venus registers: the wrapper's version, interrupt status/clear and CPU status, the firmware's control status, the
+// A2H soft interrupt's clear (hfi_venus_io.h: CPU_CS at 0xd2000, the wrapper at 0xe0000)
+enum { EWrapperHwVersion = 0xe0000, EWrapperIntrStatus = 0xe000c, EWrapperIntrClear = 0xe0014,
+	EWrapperCpuStatus = 0xe2014, ECtrlStatus = 0xd204c, EA2hSoftIntClr = 0xd201c };
+const TUint32 KRegsSize = 0xff000;								// bonito's I/O map of Venus
+const TUint32 KIntId = 32 + 174;								// DTB interrupts <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>
+// VN3: the SMMU streams (DTB iommus <0x10a0 0x8>, <0x10b0 0x0>, as exact matches) and the IOVA window: Venus
+// addresses 32 bits below 0xe0000000 (Linux dma_mask), and [0, 0x70800000) is content-protected (ProtectVideo)
+static const TUint32 KStreams[] = { 0x10a0, 0x10a8, 0x10b0 };
+const TUint32 KWindow = 0x80000000, KWindowEnd = 0xe0000000, KBufMax = 0x10000000;
 // GDSCR bits (gdsc.c): power on, SW collapse, HW control, SW override, the wait fields; CFG: power-up complete
 const TUint32 KPwrOn = 1u << 31, KCollapse = 1, KHwCtrl = 2, KSwOverride = 4, KWaits = 0xfff000;
 const TUint32 KWaitVals = 2u << 20 | 8u << 16 | 2u << 12, KPowerUpDone = 1u << 16;
@@ -40,7 +55,8 @@ static volatile TUint32& V(TUint32 aOff) { return *(volatile TUint32*)A64_Io(KVi
 static volatile TUint32& W(TUint32 aOff) { return *(volatile TUint32*)A64_Io(KVenus + aOff); }
 
 static TInt Step, Error;										// 0 off, 1 powered + loading, 2 running
-static TBool Powered, Vcodec0;
+static volatile TBool Powered;									// read by the ISR
+static TBool Vcodec0;
 
 static TBool Wait(volatile TUint32& aReg, TUint32 aMask, TBool aSet)	// up to ~2 ms (Linux's GDSC poll limit)
 	{
@@ -188,6 +204,257 @@ static TInt ProtectVideo()
 	return r;
 	}
 
+// ---- VN3-VN4: DMA buffers in Venus's SMMU context. A buffer is a shared chunk, physically contiguous, owned by the
+// kernel until op 7 (or op 4) frees it, with a handle in the caller's process; IOVAs are first-fit in the window.
+struct SBuf { DChunk* iChunk; TLinAddr iKern; TUint32 iIova, iSize; TBool iCached; };
+const TInt KMaxBufs = 64;
+static SBuf Bufs[KMaxBufs];
+static TInt Ctx = -1;											// the SMMU context (Smmu_Attach)
+static DMutex* BufLock;
+static NFastMutex BufLockInit;
+
+static SBuf* Find(TUint32 aIova, TUint32 aLen)					// the buffer holding [aIova, aIova + aLen)
+	{
+	for (TInt i = 0; i < KMaxBufs; ++i)
+		if (Bufs[i].iChunk && aIova >= Bufs[i].iIova && aIova - Bufs[i].iIova < Bufs[i].iSize
+			&& aLen <= Bufs[i].iSize - (aIova - Bufs[i].iIova))
+			return &Bufs[i];
+	return NULL;
+	}
+
+static void FreeBuf(SBuf& aBuf)
+	{
+	Smmu_Unmap(Ctx, aBuf.iIova, aBuf.iSize);					// Venus can't reach it any more, then the pages go
+	NKern::ThreadEnterCS();
+	Kern::ChunkClose(aBuf.iChunk);								// the caller's handle keeps its mapping until closed
+	NKern::ThreadLeaveCS();
+	aBuf.iChunk = NULL;
+	}
+
+static TInt Alloc(TUint32 aSize, TBool aCached, TInt& aHandle, TUint32& aIova)
+	{
+	aSize = (aSize + 0xfff) & ~0xfffu;
+	if (!aSize || aSize > KBufMax)
+		return KErrArgument;
+	if (Ctx < 0 && (Ctx = Smmu_Attach(KStreams, 3)) < 0)
+		{
+		TInt r = Ctx;
+		Ctx = -1;
+		return r;
+		}
+	SBuf* b = NULL;
+	for (TInt i = 0; i < KMaxBufs && !b; ++i)
+		if (!Bufs[i].iChunk)
+			b = &Bufs[i];
+	if (!b)
+		return KErrOverflow;
+	TUint32 iova = KWindow;										// first fit: past every buffer it overlaps
+	for (TBool moved = ETrue; moved; )
+		{
+		moved = EFalse;
+		for (TInt i = 0; i < KMaxBufs; ++i)
+			if (Bufs[i].iChunk && iova < Bufs[i].iIova + Bufs[i].iSize && Bufs[i].iIova < iova + aSize)
+				iova = Bufs[i].iIova + Bufs[i].iSize, moved = ETrue;
+		if (iova + aSize > KWindowEnd || iova + aSize < iova)
+			return KErrNoMemory;
+		}
+	TChunkCreateInfo info;
+	info.iType = TChunkCreateInfo::ESharedKernelMultiple;
+	info.iMaxSize = aSize;
+	info.iMapAttr = aCached ? EMapAttrCachedMax : EMapAttrBufferedNC;	// the HFI queues: uncached, as Linux's WC
+	info.iOwnsMemory = ETrue;
+	DChunk* chunk = NULL;
+	TLinAddr kern = 0;
+	TUint32 attr = 0, phys = 0;
+	NKern::ThreadEnterCS();
+	TInt r = Kern::ChunkCreate(info, chunk, kern, attr);
+	if (r == KErrNone)
+		r = Kern::ChunkCommitContiguous(chunk, 0, aSize, phys);
+	if (r == KErrNone)
+		{
+		memclr((TAny*)kern, aSize);
+		if (aCached)
+			Cache::SyncMemoryBeforeDmaWrite(kern, aSize);
+		r = Smmu_Map(Ctx, iova, phys, aSize);
+		}
+	TInt h = r == KErrNone ? Kern::MakeHandleAndOpen(NULL, chunk, EOwnerProcess) : r;
+	if (h < 0)
+		{
+		if (r == KErrNone)
+			Smmu_Unmap(Ctx, iova, aSize);
+		if (chunk)
+			Kern::ChunkClose(chunk);
+		}
+	NKern::ThreadLeaveCS();
+	if (h < 0)
+		return h;
+	b->iChunk = chunk;
+	b->iKern = kern;
+	b->iIova = iova;
+	b->iSize = aSize;
+	b->iCached = aCached;
+	aHandle = h;
+	aIova = iova;
+	return KErrNone;
+	}
+
+// op 8's directions: 0 the CPU wrote, Venus will read; 1 Venus will write; 2 Venus wrote, the CPU will read
+static TInt Sync(TUint32 aIova, TUint32 aLen, TInt aDir)
+	{
+	SBuf* b = Find(aIova, aLen);
+	if (!b || aDir < 0 || aDir > 2)
+		return KErrArgument;
+	if (!b->iCached || !aLen)
+		return KErrNone;
+	TLinAddr a = b->iKern + (aIova - b->iIova);
+	if (aDir == 0)
+		Cache::SyncMemoryBeforeDmaWrite(a, aLen);
+	else if (aDir == 1)
+		Cache::SyncMemoryBeforeDmaRead(a, aLen);
+	else
+		Cache::SyncMemoryAfterDmaRead(a, aLen);
+	return KErrNone;
+	}
+
+static void FreeAll()
+	{
+	for (TInt i = 0; i < KMaxBufs; ++i)
+		if (Bufs[i].iChunk)
+			FreeBuf(Bufs[i]);
+	}
+
+// ---- VN4: the interrupt. The ISR reads and clears the wrapper's status (A2H bit 2, watchdog bit 4), as Linux
+// venus_isr, gathers it, and masks the line until VENUSD waits again (op 9); a DFC completes the waiting request.
+static volatile TUint32 IrqBits;								// gathered since the last completion
+static TUint32 Irqs, Watchdogs;
+static TBool Bound;
+static NFastMutex WaitLock;
+static DThread* Waiter;
+static TRequestStatus* WaitStatus;
+
+static void Notify()											// thread context (the DFC, op 9)
+	{
+	NKern::FMWait(&WaitLock);
+	DThread* t = NULL;
+	TRequestStatus* st = WaitStatus;
+	TUint32 bits = 0;
+	if (Waiter && (bits = __e32_atomic_swp_ord32(&IrqBits, 0)) != 0)
+		t = Waiter, Waiter = NULL, WaitStatus = NULL;
+	TBool waiting = Waiter != NULL;								// nothing came (or nothing set): the line back on
+	NKern::FMSignal(&WaitLock);
+	if (waiting && Bound)
+		A64_MaskSpi(KIntId, EFalse);
+	if (t)
+		{
+		Kern::RequestComplete(t, st, (TInt)(bits & 0x7fffffff));
+		NKern::ThreadEnterCS();
+		t->Close(NULL);
+		NKern::ThreadLeaveCS();
+		}
+	}
+
+static void IrqDfcFn(TAny*) { Notify(); }
+static TDfc IrqDfc(IrqDfcFn, NULL, 1);
+
+static void Isr(TAny*)
+	{
+	A64_MaskSpi(KIntId, ETrue);
+	if (Powered)
+		{
+		TUint32 s = W(EWrapperIntrStatus);
+		W(EA2hSoftIntClr) = 1;
+		W(EWrapperIntrClear) = s;
+		__e32_atomic_ior_ord32(&IrqBits, s);
+		++Irqs;
+		if (s & 0x10)
+			++Watchdogs;
+		}
+	IrqDfc.Add();
+	}
+
+// op 9 (aArm): keep the caller's request, completed with the status bits once an interrupt came (at once if one
+// came since the last); op 10: complete the caller's own with KErrCancel; aThread NULL (op 4): any, with KErrAbort
+static TInt Await(TBool aArm, DThread* aThread, TRequestStatus* aStatus)
+	{
+	if (aArm)
+		{
+		if (!aStatus)
+			return KErrArgument;
+		if (!Powered)
+			return KErrNotReady;
+		if (!Bound)
+			{
+			IrqDfc.SetDfcQ(Kern::DfcQue0());
+			TInt r = A64_BindSpi(KIntId, Isr, NULL);
+			if (r != KErrNone)
+				return r;
+			Bound = ETrue;
+			}
+		NKern::ThreadEnterCS();
+		aThread->Open();
+		NKern::ThreadLeaveCS();
+		NKern::FMWait(&WaitLock);
+		DThread* dead = Waiter && Waiter->iExitType != EExitPending ? Waiter : NULL;
+		if (dead)
+			Waiter = NULL;										// a restarted VENUSD takes over its dead one's wait
+		TBool busy = Waiter != NULL;
+		if (!busy)
+			Waiter = aThread, WaitStatus = aStatus;
+		NKern::FMSignal(&WaitLock);
+		if (dead || busy)										// never both: a dead waiter makes room
+			{
+			NKern::ThreadEnterCS();
+			(dead ? dead : aThread)->Close(NULL);
+			NKern::ThreadLeaveCS();
+			}
+		if (busy)
+			return KErrInUse;
+		Notify();
+		return KErrNone;
+		}
+	NKern::FMWait(&WaitLock);
+	TBool mine = Waiter && (Waiter == aThread || !aThread);
+	DThread* t = mine ? Waiter : NULL;
+	TRequestStatus* s = WaitStatus;
+	if (mine)
+		Waiter = NULL, WaitStatus = NULL;
+	NKern::FMSignal(&WaitLock);
+	if (t)
+		{
+		Kern::RequestComplete(t, s, aThread ? KErrCancel : KErrAbort);
+		NKern::ThreadEnterCS();
+		t->Close(NULL);
+		NKern::ThreadLeaveCS();
+		}
+	return KErrNone;
+	}
+
+static void Report(TDes8& aOut)									// the device list's and the monitor's detail
+	{
+	TInt bufs = 0;
+	TUint32 bytes = 0;
+	for (TInt i = 0; i < KMaxBufs; ++i)
+		if (Bufs[i].iChunk)
+			++bufs, bytes += Bufs[i].iSize;
+	A64Device_Format(aOut, "; %d buffers (%u KB), irqs %u (watchdog %u)", bufs, bytes >> 10, Irqs, Watchdogs);
+	TUint32 fsr = 0, fsynr = 0;
+	TUint64 far = 0;
+	if (Smmu_CtxFault(Ctx, fsr, far, fsynr) == KErrNone && fsr)
+		A64Device_Format(aOut, "; smmu fault fsr %08x far %08x fsynr %08x", fsr, (TUint32)far, fsynr);
+	}
+
+// the monitor's "venus": the state, the wrapper's interrupt status, the firmware's control status, the buffers,
+// the interrupts and the SMMU context's last fault (VN3)
+void Venus_Monitor(TInt, const TPtrC8*, const TUint64*)
+	{
+	TBuf8<160> d;
+	Report(d);
+	A64Mon_Say("venus: step %d error %d ctx %d intr %08x ctrl %08x%S", Step, Error, Ctx,
+		Powered ? (TUint32)W(EWrapperIntrStatus) : 0, Powered ? (TUint32)W(ECtrlStatus) : 0, &d);
+	}
+
+struct SIo { TUint32 iA, iB, iLen, iBuf; };
+
 static TInt Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, TUint32 aLen)
 	{
 	TInt r;
@@ -237,6 +504,10 @@ static TInt Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, 
 		Kern::Printf("[venus] stop: PAS shutdown (step %d) -> %d", Step, r);
 		if (r != KErrNone && Step == 2)
 			return Error = r;									// still running: keep it powered
+		if (Bound)
+			A64_MaskSpi(KIntId, ETrue);
+		Await(EFalse, NULL, NULL);								// VENUSD's wait ends with KErrAbort
+		FreeAll();
 		PowerOff();
 		Step = 0;
 		Error = 0;
@@ -248,9 +519,62 @@ static TInt Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, 
 	return KErrArgument;
 	}
 
-struct SIo { TUint32 iA, iB, iLen, iBuf; };
+// ops 6-12 (qcom_venus.h)
+static TInt Ops(TInt aOp, SIo& aIo, TAny* a1, TAny* a2)
+	{
+	DThread* t = &Kern::CurrentThread();
+	if (aOp == 9 || aOp == 10)
+		return Await(aOp == 9, t, (TRequestStatus*)a2);
+	if (aOp == 11 || aOp == 12)									// a register, for the HFI driver
+		{
+		if (!Powered)
+			return KErrNotReady;
+		if (aIo.iB >= KRegsSize || (aIo.iB & 3))
+			return KErrArgument;
+		if (aOp == 12)
+			{
+			W(aIo.iB) = aIo.iLen;
+			return KErrNone;
+			}
+		aIo.iLen = W(aIo.iB);
+		kumemput32(a1, &aIo, sizeof(aIo));
+		return KErrNone;
+		}
+	if (aOp < 6 || aOp > 8)
+		return KErrArgument;
+	TInt r = A64Mutex_Init(BufLock, BufLockInit, _L("Venus"), KMutexOrdGeneral2);
+	if (r != KErrNone)
+		return r;
+	NKern::ThreadEnterCS();
+	Kern::MutexWait(*BufLock);
+	if (aOp == 6)
+		{
+		TInt h = 0;
+		TUint32 iova = 0;
+		if ((r = Alloc(aIo.iLen, (aIo.iA >> 8) & 1, h, iova)) == KErrNone)
+			{
+			SIo out = { (TUint32)h, iova, (aIo.iLen + 0xfff) & ~0xfffu, 0 };
+			kumemput32(a1, &out, sizeof(out));
+			}
+		else
+			Kern::Printf("[venus] alloc %x -> %d", aIo.iLen, r);
+		}
+	else if (aOp == 7)
+		{
+		SBuf* b = Find(aIo.iB, 0);
+		if (b && b->iIova == aIo.iB)
+			FreeBuf(*b);
+		else
+			r = KErrNotFound;
+		}
+	else
+		r = Sync(aIo.iB, aIo.iLen, aIo.iA >> 8);
+	Kern::MutexSignal(*BufLock);
+	NKern::ThreadLeaveCS();
+	return r;
+	}
 
-TInt Venus_Hal(TAny* a1, TAny*)
+TInt Venus_Hal(TAny* a1, TAny* a2)
 	{
 	if (!Kern::CurrentThreadHasCapability(ECapabilityCommDD, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian Venus")))
 		return KErrPermissionDenied;
@@ -264,6 +588,8 @@ TInt Venus_Hal(TAny* a1, TAny*)
 		kumemput32(a1, &out, sizeof(out));
 		return KErrNone;
 		}
+	if (op >= 6)
+		return Ops(op, io, a1, a2);
 	if (io.iLen > 0x10000)
 		return KErrArgument;
 	TUint8* k = NULL;
@@ -287,6 +613,7 @@ static TA64DevState VenusStatus(TDes8& aDetail)
 	{
 	static const char* const KSteps[] = { "off (VENUSD loads it)", "loading", "running (firmware up)" };
 	A64Device_Format(aDetail, "%s", KSteps[Step >= 0 && Step <= 2 ? Step : 0]);
+	Report(aDetail);
 	if (Error)
 		{
 		A64Device_Format(aDetail, "; failed: %d", Error);

@@ -5,7 +5,7 @@
 // log. Commands come as text lines from a transport -- the PL011 on QEMU (Ctrl-B, then a line), USB CDC-ACM on the
 // Pixel -- and answer through that transport's blocking writer:
 //   help | log | lastlog | drivers (the device registry, a64_device.h) | peek <phys> [n] | poke <phys> <val> | spmi r <sid> <addr> | spmi w <sid> <addr> <val>
-//   rpmh <bcm> (vote a bus clock manager, Pixel) | scm | smem | fw ls|sha | smp2p | qmp | mss | glink (telephony, Pixel: qcom_telmon.cpp)
+//   rpmh <bcm> (vote a bus clock manager, Pixel) | scm | smem | fw ls|sha | smp2p | qmp | mss | glink (telephony, Pixel: qcom_telmon.cpp) | venus (qcom_venus.cpp)
 //   blk info | blk gpt | blk read <lba> [n] | blk dump <lba> <n> | blk put <lba> <n> (vendor_a/_b, DISK_C=2) | slot | slot ok (dry run) | slot ok now | slot boot (dry run) | touch | keys | threads | cpus | cpufreq | tap <x> <y> | swipe <x1> <y1> <x2> <y2> [moves [ms]]
 //   key <scancode> | type <text> | shot | reboot | poweroff | fastboot | thermal | rtc | date <unix UTC s> [UTC offset s]
 // "shot" sends "SHOT <w> <h>\n" and then w*h*4 bytes of BGRX pixels; "blk dump" sends "DUMP <n>\n", n*512 raw bytes,
@@ -230,6 +230,8 @@ TInt A64UsbDebugSet(TInt aOn);								// a64_variant.cpp (weak) / qcom_dwc3.cpp
 __attribute__((weak)) void A64RpmhVote(const TDesC8&, TDes8& aOut) { aOut.Copy((const TUint8*)"rpmh: not on this board", 23); }
 // qcom_telmon.cpp on the Pixel: the modem path (docs/hardware/modem.md C2/C3)
 __attribute__((weak)) void A64Tel_Monitor(TInt, const TPtrC8*, const TUint64*) { Say("telephony: not on this board"); }
+// Venus (qcom_venus.cpp, bonito only)
+__attribute__((weak)) void Venus_Monitor(TInt, const TPtrC8*, const TUint64*) { Say("venus: not on this board"); }
 __attribute__((weak)) int Spmi_Read(unsigned, unsigned) { return KErrNotSupported; }
 __attribute__((weak)) int Spmi_Write(unsigned, unsigned, unsigned) { return KErrNotSupported; }
 void A64DumpThreads();										// below, needs scheduler internals
@@ -554,7 +556,7 @@ void A64Mon_Line(const TDesC8& aLine, TMonWrite aWrite)
 	NKern::ThreadEnterCS();
 	const TPtrC8& c = arg[0];
 	if (Eq(c, "help"))
-		Say("help log lastlog console drivers peek poke spmi rpmh scm smem fw smp2p qmp mss glink blk slot touch keys threads cpus cpufreq usb tap swipe key type shot reboot poweroff fastboot wdt thermal battery panel rtc date");
+		Say("help log lastlog console drivers peek poke spmi rpmh scm smem fw smp2p qmp mss glink blk slot venus touch keys threads cpus cpufreq usb tap swipe key type shot reboot poweroff fastboot wdt thermal battery panel rtc date");
 	else if (Eq(c, "console"))							// dev mode: the kernel log on screen (Pixel)
 		{
 		if (argc >= 2)
@@ -614,6 +616,13 @@ void A64Mon_Line(const TDesC8& aLine, TMonWrite aWrite)
 		{
 		TInt x;
 		XTRAP(x, XT_DEFAULT, A64Tel_Monitor(argc, arg, num));
+		if (x)
+			Say("%S: trap %d", &c, x);
+		}
+	else if (Eq(c, "venus"))
+		{
+		TInt x;
+		XTRAP(x, XT_DEFAULT, Venus_Monitor(argc, arg, num));
 		if (x)
 			Say("%S: trap %d", &c, x);
 		}

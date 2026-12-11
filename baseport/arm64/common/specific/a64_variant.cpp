@@ -65,7 +65,7 @@ public:
 enum { ENeoHalLogRead = 0x4e00, ENeoHalLastLogRead, ENeoHalConsoleSet, ENeoHalConsoleGet, ENeoHalUsbDebugSet,
 	ENeoHalUsbDebugGet, ENeoHalBootOk = 0x4e06,
 	ENeoHalSlotInfo = 0x4e09, ENeoHalBuildInfo = 0x4e0a, ENeoHalPower = 0x4e0b, ENeoHalRtcRead = 0x4e0c, ENeoHalDeviceList = 0x4e19, ENeoHalBatteryRead = 0x4e1a, ENeoHalWlanScan = 0x4e1e, ENeoHalWlanLink = 0x4e1f,
-	ENeoHalCpuBoost = 0x4e29, ENeoHalCellLink = 0x4e2b };
+	ENeoHalCpuBoost = 0x4e29, ENeoHalCellLink = 0x4e2b, ENeoHalVenus = 0x4e2c };
 //   ENeoHalPower       a1 = 0 restart, 1 restart to fastboot, 2 power off (PowerMgmt). Returns only on a failure; the
 //                      caller finalises the drives first (neoui's Power menu)
 //   ENeoHalRtcRead     a1 = TUint32* -> the PMIC RTC's raw seconds; KErrNotSupported without one (QEMU)
@@ -87,6 +87,9 @@ __attribute__((weak)) TInt Wcn3990_LinkHal(TAny*, TAny*) { return KErrNotSupport
 // ENeoHalCellLink: a1 = op, a2 = its argument: mobile data through IPA, IP packets both ways, MODEMD's start/stop (C10a;
 // the ops at qcom_ipa.cpp Ipa_CellLinkHal; Read+WriteDeviceData, as WlanLink). KErrNotSupported without IPA (QEMU)
 __attribute__((weak)) TInt Ipa_CellLinkHal(TAny*, TAny*) { return KErrNotSupported; }
+// ENeoHalVenus: a1 = SIo { op | segment << 8; offset; len; buf }: Venus, the video codec: power, its firmware through
+// TrustZone PAS 9, state, stop (qcom_venus.cpp, docs hardware/venus.md VN1-VN2; CommDD). KErrNotSupported elsewhere
+__attribute__((weak)) TInt Venus_Hal(TAny*, TAny*) { return KErrNotSupported; }
 void A64_RebootNormal();									// a64_reboot.cpp (weak QEMU defaults: a64_dbgmon.cpp)
 void A64_RebootToFastboot();
 TInt A64_PowerOff();
@@ -205,6 +208,8 @@ TInt DA64Variant::VariantHal(TInt aFunction, TAny* a1, TAny* a2)
 			!Kern::CurrentThreadHasCapability(ECapabilityWriteDeviceData, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian cellular data")))
 			return KErrPermissionDenied;
 		return Ipa_CellLinkHal(a1, a2);
+	case ENeoHalVenus:
+		return Venus_Hal(a1, a2);
 	case ENeoHalBatteryRead:
 		if (!Kern::CurrentThreadHasCapability(ECapabilityReadDeviceData, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian battery")))
 			return KErrPermissionDenied;

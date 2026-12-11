@@ -78,6 +78,9 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x03510000, 0x00001000, 1 },		// TLMM west tile: gpio16 (Bottom amp reset)
 	{ 0x62b48000, 0x00004000, 1 },		// LPASS LPI TLMM gpio8-11: the amps' TDM (i2s1; touched once the ADSP is up)
 	{ 0x0ae00000, 0x00090000, 1 },		// MDSS + MDP (DPU): ABL's splash pipeline, read for the DSI work (D2 display)
+	{ 0x0010b000, 0x00001000, 1 },		// GCC: video AHB/AXI/XO clock branches (qcom_venus.cpp)
+	{ 0x0ab00000, 0x00001000, 1 },		// VIDEO_CC: Venus GDSCs, venus_clk_src, clock branches
+	{ 0x0aa00000, 0x000ff000, 1 },		// Venus: CPU_CS (+0xd2000), wrapper (+0xe0000); read only once powered
 	{ 0x0ae94000, 0x00001000, 1 },		// DSI0 controller (+0) and its 10-nm PHY (+0x400): the SOFEF00 panel
 	{ 0x18832000, 0x00001000, 1 },		// WCN3990: the shadow registers (source write-index doorbells, qcom_wcn3990.cpp)
 	{ 0x18a40000, 0x0000d000, 1 },		// WCN3990: copy engines 0-11 + the CE wrapper (rri address)

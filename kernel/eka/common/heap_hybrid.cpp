@@ -9,7 +9,7 @@
 // Nokia Corporation - initial contribution.
 //
 // Contributors:
-// The NeoSymbian Authors (2026): a big hybrid heap gets a paged zone of at most 128 MB, not one as big as the heap.
+// The NeoSymbian Authors (2026): a big hybrid heap gets a paged zone of at most 128 MB; a paged ReAlloc falls back to DL.
 // Description:
 // kernel\eka\common\heap_hybrid.cpp
 // 
@@ -787,10 +787,13 @@ TAny* RHybridHeap::ReAllocImpl(TAny* aPtr, TInt aSize, TInt aMode)
 			__PAGE_BFR_CHECK(aPtr);			
 			newp = PagedReallocate(aPtr, aSize, aMode);		// old and new in paged allocator
 			Unlock();
-			__DEBUG_RESTORE(newp);
-			__UPDATE_ALLOC_COUNT(aPtr,newp, ++iAllocCount);
-			__UPDATE_TOTAL_ALLOC(newp, oldsize);
-			return newp;
+			if ( newp || (aMode & ENeverMove) )	// NeoSymbian: a full paged zone falls to alloc + copy (Alloc tries DL)
+				{
+				__DEBUG_RESTORE(newp);
+				__UPDATE_ALLOC_COUNT(aPtr,newp, ++iAllocCount);
+				__UPDATE_TOTAL_ALLOC(newp, oldsize);
+				return newp;
+				}
 			}
 		}
 	else

@@ -24,7 +24,10 @@
 //   10 = complete the caller's op 9 request with KErrCancel
 //   11 = read the Venus register at offset (< 0xff000): written back into the SIo's len; 12 = write len to it.
 //       Both KErrNotReady while Venus is off
-//   op 4 (stop) also frees every buffer
+//   13 = performance level, offset 0 = venus_clk_src on XO (19.2 MHz) + the keepalive vote (2500 kBps on MM3/MM2),
+//       1 = 100 MHz from video PLL0 (400 MHz / 4) + the 1080p30 decode vote (66250 kBps average, 82375 peak).
+//       KErrNotReady while Venus is off; if the PLL won't lock (or the switch fails) it's back at 0 with the error
+//   op 4 (stop) also frees every buffer and drops to level 0
 TInt Venus_Hal(TAny* a1, TAny* a2);
 void Venus_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum);	// the debug monitor's "venus"
 #endif

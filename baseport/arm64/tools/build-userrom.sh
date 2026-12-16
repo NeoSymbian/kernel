@@ -88,9 +88,15 @@ if rofs:
         if z.lower() in core or z.lower() in (r"sys\data\estart.txt", r"resource\neosymbian\build.txt"):
             keep += [o, v]
         else:
-            # executables get every capability, as the XIP ROM's (rombuild.py --xinfo cap1/cap2): the images' own
-            # headers say none, and servers like !Windowserver need ProtServ
-            lines.append("file=%s %s capability=All" % (path, z) if o == "--xip" else "data=%s %s" % (path, z))
+            # executables get every capability, as the XIP ROM's (rombuild.py --xinfo cap1/cap2): the 2010 images'
+            # headers say none, and servers like !Windowserver need ProtServ. An EXE whose header names capabilities
+            # keeps them, as in the XIP ROM (_header_caps): a Rust EXE's exes.txt caps= (store NS18, build_rust_exe.py)
+            if o == "--xip":
+                img = E32Xip(path, z)
+                keep_caps = img.is_exe and (img.cap1 or img.cap2)
+                lines.append("file=%s %s%s" % (path, z, "" if keep_caps else " capability=All"))
+            else:
+                lines.append("data=%s %s" % (path, z))
     selected = list(zip(res[0::2], res[1::2]))
     res = keep
     open(oby, "w").write("\n".join(lines) + "\n")

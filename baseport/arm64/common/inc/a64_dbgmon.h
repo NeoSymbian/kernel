@@ -17,5 +17,6 @@ void A64Mon_PutChunk(const TUint8* aData, TInt aLen, TBool aLast, TMonWrite aWri
 void A64DumpThreads();
 void A64Key_Type(TUint8 aChar);
 void A64Mon_Say(const char* aFmt, ...);					// one answer line (< 256 bytes), for board files' commands
+void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum);		// qcom_dpu.cpp (DP1)
 void A64Tel_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum);	// qcom_telmon.cpp								// one ASCII character as a paced key press (thread)
 #endif

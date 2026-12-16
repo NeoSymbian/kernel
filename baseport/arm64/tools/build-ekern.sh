@@ -78,6 +78,7 @@ $EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/a64_devices.cpp" -o "$I/a64_devi
 $EKXX $DEFS $INCS $PRE -I "$EKA/include/drivers" -DInitExtension=InitExtension_pipe -DKernelModuleEntry=KernelModuleEntry_pipe \
 	-DCreateLogicalDevice=CreateLogicalDevice_pipe -c "$EKA/drivers/pipe/dpipe.cpp" -o "$I/dpipe.o"
 $EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/a64_pipe.cpp" -o "$I/a64_pipe.o"
+$EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/d_gpu.cpp" -o "$I/d_gpu.o"	# the NeoGpu LDD (GX1); the board's GPU: neo_gpu_hw.h
 $EKXX $DEFS $INCS $PRE -Dprivate=public -Dprotected=public \
 	-c "$BSP/common/specific/a64_dbgmon.cpp" -o "$I/a64_dbgmon.o"	# the debug monitor; its thread dump reads scheduler internals
 # the board's own kernel extensions and drivers (its variant.conf: variant_drivers)

@@ -82,6 +82,13 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x0ab00000, 0x00001000, 1 },		// VIDEO_CC: Venus GDSCs, venus_clk_src, clock branches
 	{ 0x0aa00000, 0x000ff000, 1 },		// Venus: CPU_CS (+0xd2000), wrapper (+0xe0000); read only once powered
 	{ 0x0aeb0000, 0x00003000, 1 },		// the DPU's VBIF: its memory port's error and halt registers (qcom_dpu.cpp)
+	{ 0x05000000, 0x000a0000, 1 },		// GX1: the GPU (+0, GX: only while on), Adreno SMMU (+0x40000), GMU (+0x6a000),
+										// GPU_CC (+0x90000), CX_MISC (+0x9e000); the GMU and SMMU only once CX is on
+	{ 0x00171000, 0x00001000, 1 },		// GCC: GPU config AHB, GPU MEMNOC branches (qcom_gpucc.cpp)
+	{ 0x00144000, 0x00001000, 1 },		// GCC: DDRSS GPU AXI branch
+	{ 0x0b280000, 0x00010000, 1 },		// GPU PDC (AOSS, always on): TCS sleep/wake commands (qcom_gmu.cpp)
+	{ 0x0b480000, 0x00010000, 1 },		// GPU PDC sequence memory
+	{ 0x00784000, 0x00001000, 1 },		// QFPROM: the GPU speed-bin fuse at +0x1a0
 	{ 0x0ae94000, 0x00001000, 1 },		// DSI0 controller (+0) and its 10-nm PHY (+0x400): the SOFEF00 panel
 	{ 0x18832000, 0x00001000, 1 },		// WCN3990: the shadow registers (source write-index doorbells, qcom_wcn3990.cpp)
 	{ 0x18a40000, 0x0000d000, 1 },		// WCN3990: copy engines 0-11 + the CE wrapper (rri address)

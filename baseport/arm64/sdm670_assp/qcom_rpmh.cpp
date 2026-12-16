@@ -57,6 +57,11 @@ static TInt Find(const char* aName, TUint32& aAddr, const TUint8*& aAux, TInt& a
 	return KErrNotFound;
 	}
 
+TInt CmdDb_Aux(const char* aName, TUint32& aAddr, const TUint8*& aAux, TInt& aLen)
+	{
+	return Find(aName, aAddr, aAux, aLen);
+	}
+
 TInt CmdDb_Find(const char* aName, TUint32& aAddr, TUint32 aAux[2])
 	{
 	const TUint8* aux = NULL;
@@ -220,6 +225,39 @@ void A64RpmhVote(const TDesC8& aName, TDes8& aOut)
 		Arc_Vote(n, 64, &aOut);								// "cx.lvl": low_svs, the eMMC's DT opp at 20 MHz
 	else
 		Bcm_Vote(n, 52286, 80000, 16, &aOut);
+	}
+
+// the debug monitor's "cmddb <name>": a lookup, never a vote (GX1). A rail ("gfx.lvl") lists its levels (u16 vlvl),
+// a BCM its bcm_db (unit, width, vcd), anything else its first aux bytes.
+void A64CmdDbLookup(const TDesC8& aName, TDes8& aOut)
+	{
+	char n[9] = { 0 };
+	TBool arc = EFalse;
+	for (TInt i = 0; i < aName.Length() && i < 8; ++i)
+		{
+		n[i] = (char)aName[i];
+		arc = arc || n[i] == '.';
+		}
+	TUint32 addr = 0;
+	const TUint8* aux = NULL;
+	TInt len = 0;
+	TInt r = Find(n, addr, aux, len);
+	TPtrC8 name((const TUint8*)n);
+	Fmt(aOut, "%S: addr %05x aux %d bytes -> %d", &name, addr, len, r);
+	if (r != KErrNone)
+		return;
+	if (arc)
+		{
+		aOut.Append((const TUint8*)"; levels", 8);
+		for (TInt i = 0; i < len / 2 && i < 16; ++i)
+			Fmt(aOut, " %d", aux[2 * i] | (aux[2 * i + 1] << 8));
+		}
+	else if (len >= 8)
+		Fmt(aOut, "; unit %d width %d vcd %d", aux[0] | aux[1] << 8 | aux[2] << 16 | aux[3] << 24, aux[4] | aux[5] << 8,
+			aux[6]);
+	else
+		for (TInt i = 0; i < len; ++i)
+			Fmt(aOut, " %02x", aux[i]);
 	}
 
 // an ARC (power rail) corner (Linux pmdomain/qcom/rpmhpd.c): the aux data lists the rail's levels (u16 vlvl, e.g.

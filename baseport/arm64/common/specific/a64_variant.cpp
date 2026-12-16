@@ -381,6 +381,7 @@ static TInt ProbeThread(TAny*)
 void A64StartMedia();									// a64_media.cpp
 void A64StartDisplay();									// a64_display.cpp
 void A64StartPipe();									// a64_pipe.cpp: the pipe LDD (RPipe, P.I.P.S. pipe())
+void A64StartGpu();										// d_gpu.cpp: the NeoGpu LDD (opens only on a board with a GPU)
 // Board/ASSP firmware state, first (SDM845: download mode off, qcom_dload.cpp).
 __attribute__((weak)) void A64StartFirmware() {}
 // Board/ASSP buses, before any peripheral starts using them (SDM670: SPMI).
@@ -431,6 +432,7 @@ extern "C" TInt A64ExtensionEntry(TInt aReason)
 	A64StartSerialKeyboard();
 	A64StartDebugSerial();
 	A64StartPipe();
+	A64StartGpu();
 	A64StartKeys();
 	A64StartCharger();
 	A64StartTouch();

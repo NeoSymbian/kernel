@@ -72,6 +72,7 @@ enum TNeoGpuParamId
 	};
 
 struct TNeoGpuParam { TUint32 iPipe; TUint32 iParam; TUint64 iValue; TUint32 iLen; TUint32 iPad; };
+const TUint32 KNeoGpuPipe3d0 = 0x10;						// MSM_PIPE_3D0, what Mesa sends (0 is taken too)
 
 // MSM_BO_*: same values. v1 takes CACHED_COHERENT as CACHED (the CPU cleans and invalidates by CPU_PREP/FINI).
 const TUint32 KNeoGpuBoScanout = 0x00000001;				// also importable by the display (d_display)
@@ -120,7 +121,9 @@ const TUint32 KNeoGpuWaitAll = 0x1, KNeoGpuWaitForSubmit = 0x2, KNeoGpuWaitAvail
 struct TNeoGpuSyncobjWait { TUint64 iHandles; TUint64 iPoints; TInt64 iTimeoutNs; TUint32 iCount; TUint32 iFlags;
 	TUint32 iFirstSignaled; TUint32 iPad; };				// out: iFirstSignaled (wait-any)
 
-// GPUINIT.EXE streams each image in pieces (<= 64 KB), then KNeoGpuFwStart boots the GPU.
+// GPUINIT.EXE streams each image in pieces (<= 64 KB, in order, iOffset rising; iTotal = that file's size, for a zap
+// segment its .bNN file's), then ENeoGpuFwStart (no data) boots the GPU. Zap: the .mdt, then only the loadable
+// segments (iSegment = the program header's index). 32 bytes, iTotal at offset 24.
 enum TNeoGpuFwKind { ENeoGpuFwSqe = 1, ENeoGpuFwGmu = 2, ENeoGpuFwZapMdt = 3, ENeoGpuFwZapSegment = 4, ENeoGpuFwStart = 5 };
 struct TNeoGpuFirmware { TUint32 iKind; TUint32 iSegment; TUint32 iOffset; TUint32 iLen; TUint64 iData; TUint32 iTotal; TUint32 iPad; };
 

@@ -74,7 +74,8 @@ enum TNeoGpuParamId
 struct TNeoGpuParam { TUint32 iPipe; TUint32 iParam; TUint64 iValue; TUint32 iLen; TUint32 iPad; };
 const TUint32 KNeoGpuPipe3d0 = 0x10;						// MSM_PIPE_3D0, what Mesa sends (0 is taken too)
 
-// MSM_BO_*: same values. v1 takes CACHED_COHERENT as CACHED (the CPU cleans and invalidates by CPU_PREP/FINI).
+// MSM_BO_*: same values. v1 makes write-combined buffers only: CACHED_COHERENT is refused (KErrNotSupported), CACHED
+// and UNCACHED are taken as WC. shortcut: WC only, cached buffers (CPU_PREP/FINI maintenance) when a user needs them.
 const TUint32 KNeoGpuBoScanout = 0x00000001;				// also importable by the display (d_display)
 const TUint32 KNeoGpuBoGpuReadOnly = 0x00000002;
 const TUint32 KNeoGpuBoCached = 0x00010000;
@@ -91,15 +92,20 @@ enum TNeoGpuInfoId { ENeoGpuInfoGetOffset = 0, ENeoGpuInfoGetIova = 1, ENeoGpuIn
 struct TNeoGpuGemInfo { TUint32 iHandle; TUint32 iInfo; TUint64 iValue; TUint32 iLen; TUint32 iPad; };
 
 const TUint32 KNeoGpuPrepRead = 0x01, KNeoGpuPrepWrite = 0x02, KNeoGpuPrepNoSync = 0x04;
-struct TNeoGpuCpuPrep { TUint32 iHandle; TUint32 iOp; TInt64 iTimeoutNs; };	// absolute, CLOCK_MONOTONIC-like: fast counter ns
+// Timeouts (here, TNeoGpuWait, TNeoGpuSyncobjWait) are relative, in ns: neodrm turns Mesa's absolute CLOCK_MONOTONIC
+// times into the time left. 0 = poll. Expiry is KErrTimedOut (-ETIMEDOUT), a faulted submit KErrAbort (-EIO).
+struct TNeoGpuCpuPrep { TUint32 iHandle; TUint32 iOp; TInt64 iTimeoutNs; };
 
 struct TNeoGpuMadvise { TUint32 iHandle; TUint32 iMadv; TUint32 iRetained; TUint32 iPad; };
-struct TNeoGpuShare { TUint32 iHandle; TInt32 iChunk; };	// export: in iHandle, out iChunk; import: the reverse
+// Export: in iHandle, out iChunk (a new chunk handle owned by the caller). Import: the reverse; importing a buffer this
+// channel already holds returns its existing handle (drm prime semantics).
+struct TNeoGpuShare { TUint32 iHandle; TInt32 iChunk; };
 
 struct TNeoGpuQueue { TUint32 iFlags; TUint32 iPrio; TUint32 iId; TUint32 iPad; };
 struct TNeoGpuQueueQuery { TUint64 iData; TUint32 iId; TUint32 iParam; TUint32 iLen; TUint32 iPad; };
 
-// DRM_MSM_GEM_SUBMIT. Every pointer is a user address in the caller's process (32 bits, widened to 64).
+// DRM_MSM_GEM_SUBMIT. Every pointer is a user address in the caller's process (32 bits, widened to 64). iFlags: the
+// pipe (KNeoGpuPipe3d0) and msm's MSM_SUBMIT_* bits are accepted and ignored except SYNCOBJ_IN/OUT (fence fds: none).
 const TUint32 KNeoGpuSubmitBoRead = 0x0001, KNeoGpuSubmitBoWrite = 0x0002, KNeoGpuSubmitBoDump = 0x0004;
 struct TNeoGpuSubmitBo { TUint32 iFlags; TUint32 iHandle; TUint64 iPresumed; };
 const TUint32 KNeoGpuCmdBuf = 0x0001, KNeoGpuCmdIbTarget = 0x0002, KNeoGpuCmdCtxRestore = 0x0003;

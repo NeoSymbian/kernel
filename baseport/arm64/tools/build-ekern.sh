@@ -34,6 +34,7 @@ EKXX="${X}g++-14 $CFLAGS -std=gnu++03 -fno-lifetime-dse -fno-strict-aliasing -fn
 DEFS="-D__GCC32__ -D__EPOC32__ -D__SYMBIAN32__ -D__KERNEL_MODE__ -D__IN_KERNEL__ -D_UNICODE -D__SMP__ \
       -D__MEMMODEL_FLEXIBLE__ -DMM_FLEXIBLE -D__CPU_ARMV7"
 [ "${TEL_DIAGNOSTICS:-0}" != 1 ] || DEFS="$DEFS -DTEL_DIAGNOSTICS=1"
+[ "${PLATSEC_DIAG:-0}" != 1 ] || DEFS="$DEFS -DNEO_PLATSEC_DIAG=1"
 C=$OUT/census
 FLX=$EKA/memmodel/epoc/flexible
 INCS="$INC64 \

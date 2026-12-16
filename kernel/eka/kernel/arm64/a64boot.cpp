@@ -473,6 +473,12 @@ extern "C" void A64_BootMain(TUint64 aDtb)
 	// .sis app, built for single-core phones) runs its threads one CPU at a time (Frozen Bubble's mixer thread raced
 	// its creator on 8 cores). The build marks every image of ours SMP-safe.
 	rh.iKernelConfigFlags = 1u << 12;		// EKernelConfigSMPUnsafeCompat (u32std.h)
+	// PlatSec enforcement, process isolation and the \sys\bin rule are forced on in every build
+	// (__PLATSEC_FORCED_FLAGS__, kern_priv.h); a PLATSEC_DIAG=1 build also prints each refusal as
+	// "*PlatSec* ERROR" (EKernelConfigPlatSecDiagnostics), for store ST0.
+#if defined(NEO_PLATSEC_DIAG) && NEO_PLATSEC_DIAG
+	rh.iKernelConfigFlags |= 1u << 2;		// EKernelConfigPlatSecDiagnostics
+#endif
 
 	TRomImageHeader& k = rec.iPrimary;
 	k.iUid1 = 0x1000007Au;  k.iUid2 = 0x1000008Bu;  k.iUid3 = 0x10287037u;	// EXE / kernel / SMP kernel

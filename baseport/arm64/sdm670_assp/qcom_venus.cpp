@@ -9,8 +9,9 @@
 // Facts (offsets, order, values) from Linux drivers/clk/qcom/videocc-sdm845.c, gdsc.c, gcc-sdm845.c,
 // drivers/media/platform/qcom/venus/{core.c,firmware.c,pm_helpers.c,hfi_venus_io.h} and the sdm670 interconnect
 // data; the code is ours.
-// shortcut: venus_clk_src stays on XO (19.2 MHz), as Linux leaves it until a session sets a rate; video PLL0 (Fabia,
-// 100-533 MHz) comes with decoding (VN5).
+// venus_clk_src runs on XO (19.2 MHz) until VENUSD asks for decode speed (op 13): video PLL0 (Fabia) at 400 MHz / 4 =
+// 100 MHz, Linux's rate for 1080p30 (WB10h).
+// shortcut: one decode level (100 MHz, the 1080p30 vote); Linux's 200-533 MHz steps come with 1080p60 or 4K.
 // shortcut: no CX rail vote; the CPUs' and display's keep CX above Venus's LOW_SVS at 100 MHz. Add one with VN5.
 #include <kernel/kern_priv.h>
 #include <kernel/cache.h>
@@ -34,6 +35,15 @@ enum { EVenusGdsc = 0x814, EVcodec0Gdsc = 0x874, EVenusRcg = 0x7f0, ECtlCore = 0
 	EVcodec0Core = 0x890, EVcodec0Axi = 0x930 };
 // GCC: video AHB and XO (Linux keeps both always on), video AXI (a voted branch: no reliable status)
 enum { EGccVideoAhb = 0xb004, EGccVideoAxi = 0xb01c, EGccVideoXo = 0xb028 };
+// VIDEO_CC video PLL0, a Fabia PLL (clk-alpha-pll.c): MODE, L, USER_CTL, OPMODE, FRAC (the 16-bit alpha)
+enum { EPll0 = 0x42c, EPllL = EPll0 + 0x4, EPllUserCtl = EPll0 + 0xc, EPllOpmode = EPll0 + 0x2c,
+	EPllFrac = EPll0 + 0x38 };
+const TUint32 KPllOutCtrl = 1, KPllResetN = 1u << 2, KPllFsmEna = 1u << 20, KPllUpdateBypass = 1u << 23;
+const TUint32 KPllLockDet = 1u << 31, KPllOuts = 7, KPllRun = 1;
+// 400 MHz = 19.2 MHz * (0x14 + 0xd556 / 2^16): alpha_pll_round_rate's L and alpha (rounded up) for the rate
+// venus_clk_src's 100 MHz entry asks of its parent (F(100000000, P_VIDEO_PLL0_OUT_MAIN, 4), CLK_SET_RATE_PARENT)
+const TUint32 KPllL = 0x14, KPllAlpha = 0xd556;
+const TUint32 KRcgXo = 0, KRcgPll0Div4 = 1u << 8 | 7;			// CFG: SRC_SEL 1 = PLL0, SRC_DIV 2 * 4 - 1
 // Venus registers: the wrapper's version, interrupt status/clear and CPU status, the firmware's control status, the
 // A2H soft interrupt's clear (hfi_venus_io.h: CPU_CS at 0xd2000, the wrapper at 0xe0000)
 enum { EWrapperHwVersion = 0xe0000, EWrapperIntrStatus = 0xe000c, EWrapperIntrClear = 0xe0014,
@@ -55,6 +65,7 @@ static volatile TUint32& V(TUint32 aOff) { return *(volatile TUint32*)A64_Io(KVi
 static volatile TUint32& W(TUint32 aOff) { return *(volatile TUint32*)A64_Io(KVenus + aOff); }
 
 static TInt Step, Error;										// 0 off, 1 powered + loading, 2 running
+static TInt Level;												// op 13: 0 XO + keepalive vote, 1 100 MHz + decode
 static volatile TBool Powered;									// read by the ISR
 static TBool Vcodec0;
 
@@ -110,17 +121,91 @@ static void GdscOff(TUint32 aGdscr)
 	Wait(V(aGdscr), KPwrOn, EFalse);
 	}
 
+// video-mem: qxm_venus0 (BCM MM3) -> qns2_mem_noc (MM2), 32-byte ports. Not the shared SH0/MC0 (DDR) or CN0
+// (cpu-cfg): the CPUs keep those up, and our small numbers would lower them (qcom_ipa.cpp).
+// shortcut: no aggregation with other MM3/MM2 users (there are none yet).
+static TInt Votes(TUint32 aAvgKBps, TUint32 aPeakKBps)
+	{
+	TInt r = Bcm_Vote("MM3", aAvgKBps, aPeakKBps, 32);
+	return r == KErrNone ? Bcm_Vote("MM2", aAvgKBps, aPeakKBps, 32) : r;
+	}
+
+static TInt Rcg(TUint32 aCfg)									// venus_clk_src: CFG, then UPDATE until it latches
+	{
+	V(EVenusRcg + 4) = aCfg;
+	V(EVenusRcg) |= 1;
+	return Wait(V(EVenusRcg), 1, EFalse) ? KErrNone : KErrTimedOut;	// Linux update_config waits 500 us
+	}
+
+static void PllOff()											// alpha_pll_fabia_disable
+	{
+	V(EPll0) &= ~KPllOutCtrl;
+	V(EPllUserCtl) &= ~KPllOuts;
+	V(EPllOpmode) = 0;											// STANDBY
+	}
+
+// clk_fabia_pll_configure (L, alpha, UPDATE_BYPASS, RESET_N) with the 400 MHz L/alpha, then alpha_pll_fabia_enable:
+// standby, RUN, LOCK_DET (Linux waits 1.5 ms), the main outputs, OUTCTRL. Programmed in standby, so no update latch.
+static TInt PllOn()
+	{
+	if (V(EPll0) & KPllFsmEna)									// voted (FSM) mode: not how Linux runs this PLL
+		return KErrNotSupported;
+	PllOff();
+	V(EPllL) = KPllL;
+	V(EPllFrac) = KPllAlpha;
+	V(EPll0) |= KPllUpdateBypass | KPllResetN;
+	V(EPllOpmode) = KPllRun;
+	if (!Wait(V(EPll0), KPllLockDet, ETrue))
+		{
+		Kern::Printf("[venus] video pll0 no lock: mode %08x opmode %08x", (TUint32)V(EPll0), (TUint32)V(EPllOpmode));
+		PllOff();
+		return KErrTimedOut;
+		}
+	V(EPllUserCtl) |= KPllOuts;
+	V(EPll0) |= KPllOutCtrl;
+	return KErrNone;
+	}
+
+// op 13 (Linux load_scale_v4 + the sdm845 decode table's 1080p30 row, 530000/659000 kbps): 1 = PLL0 on, venus_clk_src
+// to it, the decode vote; 0 (or a failure on the way up) = XO, PLL0 off, the keepalive vote
+static TInt SetLevel(TInt aLevel)
+	{
+	if (!Powered)
+		return KErrNotReady;
+	if (aLevel < 0 || aLevel > 1)
+		return KErrArgument;
+	if (aLevel == Level)
+		return KErrNone;
+	TInt r = KErrNone;
+	if (aLevel)
+		{
+		r = PllOn();
+		if (r == KErrNone && (r = Rcg(KRcgPll0Div4)) != KErrNone)
+			Kern::Printf("[venus] venus_clk_src won't take PLL0: rcg %08x", (TUint32)V(EVenusRcg));
+		if (r == KErrNone)
+			r = Votes(66250, 82375);
+		if (r == KErrNone)
+			{
+			Level = 1;
+			Kern::Printf("[venus] clock 100 MHz: pll0 mode %08x l %x alpha %x, rcg %08x/%08x", (TUint32)V(EPll0),
+				(TUint32)V(EPllL), (TUint32)V(EPllFrac), (TUint32)V(EVenusRcg), (TUint32)V(EVenusRcg + 4));
+			return KErrNone;
+			}
+		}
+	TInt down = Rcg(KRcgXo);									// back to XO before PLL0 stops
+	PllOff();
+	Votes(2500, 0);
+	Level = 0;
+	Kern::Printf("[venus] clock 19.2 MHz (rcg %d)%s", down, r != KErrNone ? ": decode level failed" : "");
+	return r != KErrNone ? r : down;
+	}
+
 // Linux venus_runtime_resume + core_power_v4: interconnects, then the venus GDSC, then core/iface/bus clocks
 static TInt PowerOn()
 	{
 	if (Powered)
 		return KErrNone;
-	// video-mem: qxm_venus0 (BCM MM3) -> qns2_mem_noc (MM2), 32-byte ports, Linux's 20000 kbps. Not the shared
-	// SH0/MC0 (DDR) or CN0 (cpu-cfg): the CPUs keep those up, and our small numbers would lower them (qcom_ipa.cpp).
-	// shortcut: no aggregation with other MM3/MM2 users (there are none yet); decode bandwidth comes with VN5.
-	TInt r = Bcm_Vote("MM3", 2500, 0, 32);
-	if (r == KErrNone)
-		r = Bcm_Vote("MM2", 2500, 0, 32);
+	TInt r = Votes(2500, 0);									// Linux's 20000 kbps keepalive
 	if (r != KErrNone)
 		return Fail(r, "bandwidth vote");
 	if (Branch(G(EGccVideoAhb), "gcc video ahb") != KErrNone || Branch(G(EGccVideoXo), "gcc video xo") != KErrNone)
@@ -130,9 +215,7 @@ static TInt PowerOn()
 		(TUint32)G(EGccVideoXo));
 	if ((r = GdscOn(EVenusGdsc, ECtlCore, ECtlAxi)) != KErrNone)
 		return Fail(r, "venus gdsc");
-	V(EVenusRcg + 4) = 0;										// CFG: source 0 = XO, divider bypassed
-	V(EVenusRcg) |= 1;											// UPDATE, until it latches
-	if (!Wait(V(EVenusRcg), 1, EFalse))
+	if (Rcg(KRcgXo) != KErrNone)								// source 0 = XO, divider bypassed
 		return Fail(KErrTimedOut, "venus_clk_src");
 	if (Branch(V(ECtlCore), "core") != KErrNone || Branch(V(EAhb), "iface") != KErrNone ||
 		Branch(V(ECtlAxi), "bus") != KErrNone)
@@ -179,13 +262,13 @@ static void PowerOff()
 	{
 	if (!Powered)
 		return;
+	SetLevel(0);
 	VcodecPower(EFalse);
 	V(ECtlAxi) &= ~1u;
 	V(EAhb) &= ~1u;
 	V(ECtlCore) &= ~1u;
 	GdscOff(EVenusGdsc);
-	Bcm_Vote("MM2", 0, 0, 32);									// the keepalive minimum
-	Bcm_Vote("MM3", 0, 0, 32);
+	Votes(0, 0);												// the keepalive minimum
 	Powered = EFalse;
 	Kern::Printf("[venus] powered off: gdsc %08x", (TUint32)V(EVenusGdsc));
 	}
@@ -436,7 +519,8 @@ static void Report(TDes8& aOut)									// the device list's and the monitor's d
 	for (TInt i = 0; i < KMaxBufs; ++i)
 		if (Bufs[i].iChunk)
 			++bufs, bytes += Bufs[i].iSize;
-	A64Device_Format(aOut, "; %d buffers (%u KB), irqs %u (watchdog %u)", bufs, bytes >> 10, Irqs, Watchdogs);
+	A64Device_Format(aOut, "; core %s MHz, %d buffers (%u KB), irqs %u (watchdog %u)", Level ? "100" : "19.2", bufs,
+		bytes >> 10, Irqs, Watchdogs);
 	TUint32 fsr = 0, fsynr = 0;
 	TUint64 far = 0;
 	if (Smmu_CtxFault(Ctx, fsr, far, fsynr) == KErrNone && fsr)
@@ -519,10 +603,12 @@ static TInt Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, 
 	return KErrArgument;
 	}
 
-// ops 6-12 (qcom_venus.h)
+// ops 6-13 (qcom_venus.h)
 static TInt Ops(TInt aOp, SIo& aIo, TAny* a1, TAny* a2)
 	{
 	DThread* t = &Kern::CurrentThread();
+	if (aOp == 13)
+		return SetLevel((TInt)aIo.iB);
 	if (aOp == 9 || aOp == 10)
 		return Await(aOp == 9, t, (TRequestStatus*)a2);
 	if (aOp == 11 || aOp == 12)									// a register, for the HFI driver

@@ -112,6 +112,14 @@ TUint32 InternalCache::NormalMemoryRemapRegister()
 	return ir | (ir << 16);
 	}
 
+// Only the D/I cache maintenance is broadcast by hardware, not the context synchronisation: on SMP every I-cache
+// invalidate (User::IMB_Range -> CacheMaintenance::CodeChanged -> InternalCache::Invalidate) runs T_ISB_IPI, an IPI
+// whose isb + exception return resynchronise every other core. User JITs rely on it (SpiderMonkey's
+// FlushExecutionContextForAllThreads is a no-op on Symbian, as Linux's membarrier SYNC_CORE; browser WB10c).
+#if defined(__SMP__) && !defined(__BROADCAST_ISB)
+#error "SMP without __BROADCAST_ISB: IMB_Range would leave other cores running stale instructions"
+#endif
+
 #if defined(__SMP__) && !defined(__BROADCAST_CACHE_MAINTENANCE__)
 void T_ISB_IPI::ISBIsr(TGenericIPI* aPtr)
 	{

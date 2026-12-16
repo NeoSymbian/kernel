@@ -4,12 +4,12 @@
 // under the terms of the License "Eclipse Public License v1.0"
 // which accompanies this distribution, and is available
 // at the URL "http://www.eclipse.org/legal/epl-v10.html".
-//
+// SPDX-License-Identifier: EPL-2.0 (changed by the NeoSymbian Authors)
 // Initial Contributors:
 // Nokia Corporation - initial contribution.
 //
 // Contributors:
-//
+// The NeoSymbian Authors (2026): a big hybrid heap gets a paged zone of at most 128 MB; a paged ReAlloc falls back to DL.
 // Description:
 // kernel\eka\common\heap_hybrid.cpp
 // 
@@ -787,10 +787,13 @@ TAny* RHybridHeap::ReAllocImpl(TAny* aPtr, TInt aSize, TInt aMode)
 			__PAGE_BFR_CHECK(aPtr);			
 			newp = PagedReallocate(aPtr, aSize, aMode);		// old and new in paged allocator
 			Unlock();
-			__DEBUG_RESTORE(newp);
-			__UPDATE_ALLOC_COUNT(aPtr,newp, ++iAllocCount);
-			__UPDATE_TOTAL_ALLOC(newp, oldsize);
-			return newp;
+			if ( newp || (aMode & ENeverMove) )	// NeoSymbian: a full paged zone falls to alloc + copy (Alloc tries DL)
+				{
+				__DEBUG_RESTORE(newp);
+				__UPDATE_ALLOC_COUNT(aPtr,newp, ++iAllocCount);
+				__UPDATE_TOTAL_ALLOC(newp, oldsize);
+				return newp;
+				}
 			}
 		}
 	else
@@ -2916,6 +2919,11 @@ heap anyway.  Moral of the story: Use a sensible value for aMaxLength!
 	return h;
 }
 
+// NeoSymbian: the hybrid heap's chunk is [paged zone | DL zone]. Symbian made the paged zone as big as the heap, so a
+// heap took twice its size in address space: 1 GB asked for a 2 GB chunk (USER 99), more than a process's local area.
+// Above 128 MB the paged zone stays 128 MB; bigger page allocations fall back to DL (Alloc already does).
+const TInt KMaxHybridPagedZone = 0x08000000;
+
 /**
 Creates a chunk heap of the type specified by the parameter aCreateInfo.
 
@@ -2954,7 +2962,7 @@ EXPORT_C RHeap* UserHeap::ChunkHeap(const TChunkHeapCreateInfo& aCreateInfo)
 			chunkInfo.SetNormal(0, maxLength);  // Create DL only heap
 		else
 			{
-			maxLength = 2*maxLength;
+			maxLength += Min(maxLength, KMaxHybridPagedZone);	// NeoSymbian: was 2*maxLength
 			chunkInfo.SetDisconnected(0, 0, maxLength); // Create hybrid heap
 			}
 #else
@@ -3210,7 +3218,14 @@ chunk for best results!
 	TInt offset = aOffset;
 	TInt maxLength = aMaxLength;
 	if (!dlOnly && (aMaxLength > aMinLength))
+		{
 		maxLength = offset = _ALIGN_UP(aMaxLength >> 1, pageSize);
+		if (offset > KMaxHybridPagedZone)	// NeoSymbian: a big heap keeps a 128 MB paged zone, the rest is DL
+			{
+			offset = KMaxHybridPagedZone;
+			maxLength = aMaxLength - offset;
+			}
+		}
 
 	// Try to use commit to map aMinLength physical memory for the heap, taking into account the offset.  If
 	// the operation fails, suppose that the chunk is not a disconnected heap and try to map physical memory
@@ -3274,7 +3289,7 @@ EXPORT_C TInt UserHeap::CreateThreadHeap(SStdEpocThreadCreateInfo& aInfo, RHeap*
 	//
 	// Create disconnected chunk for hybrid heap with double max length value
 	//
-	maxLength = 2*maxLength;
+	maxLength += Min(maxLength, KMaxHybridPagedZone);	// NeoSymbian: was 2*maxLength
 	createInfo.SetDisconnected(0, 0, maxLength);
 #endif	
 	// Set the paging policy of the heap chunk based on the thread's paging policy.

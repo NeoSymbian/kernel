@@ -788,6 +788,7 @@ static TInt SceneClose(SScene& aS, TBool aCommitted)
 	{
 	NeoDisplayHw_Option(KNeoDisplayOptPipes, 0);
 	NeoDisplayHw_Option(KNeoDisplayOptLmOp, -1);
+	NeoDisplayHw_Option(KNeoDisplayOptVigCsc, 0);
 	TInt rr = aCommitted ? NeoDisplayHw_Commit(NULL, 0) : KErrNone;
 	NKern::ThreadEnterCS();
 	if (rr == KErrNone)
@@ -821,14 +822,16 @@ static void PlaneTest(TInt aHoldS)
 		return;
 		}
 	TUint32 sig4[3] = { 0, 0, 0 }, sigRef[3] = { 0, 0, 0 }, sigCtl[3] = { 0, 0, 0 }, sigBlend[3] = { 0, 0, 0 };
-	TUint32 sigV[4][3] = { { 0 } };
-	TBool exact = EFalse, control = EFalse;
+	TUint32 sigV[4][3] = { { 0 } }, sigDma[3] = { 0, 0, 0 };
+	TBool exact = EFalse, control = EFalse, viaDma = EFalse;
 	TNeoDisplayHwPlane* pl = s.iPl;
+	TNeoDisplayHwPlane onDma[2] = { pl[0], s.iOne };				// the reference again, full screen on DMA2
 	// the exact tier: alpha only 0 or 255, so the picture can't depend on how the display rounds
 	Reference(s, pl, 4, 0);
-	if ((r = Shot(pl, 4, sig4, aHoldS)) == KErrNone && (r = Shot(&s.iOne, 1, sigRef, aHoldS)) == KErrNone)
+	if ((r = Shot(pl, 4, sig4, aHoldS)) == KErrNone && (r = Shot(&s.iOne, 1, sigRef, aHoldS)) == KErrNone &&
+		(r = Shot(onDma, 2, sigDma, aHoldS)) == KErrNone)
 		{
-		exact = Same(sig4, sigRef);
+		exact = Same(sig4, sigRef), viaDma = Same(sig4, sigDma);
 		pl[1].iSrc.iX += 1;										// the control: a crop one pixel off must show
 		r = Shot(pl, 4, sigCtl, 0);
 		pl[1].iSrc.iX -= 1;
@@ -837,6 +840,8 @@ static void PlaneTest(TInt aHoldS)
 	A64Mon_Say("dpu planetest: %dx%d, buffers + reference in %d ms; 4 planes %08x/%08x, the cpu's as one plane"
 		" %08x/%08x: %s; a crop 1 px off %08x: %s (%d)", s.iW, s.iH, s.iMs, sig4[0], sig4[1], sigRef[0], sigRef[1],
 		exact ? "MATCH" : "DIFFER", sigCtl[0], control ? "differs" : "SAME (the signature can't see it)", r);
+	A64Mon_Say("dpu planetest: the cpu's picture on dma2 (full screen) %08x/%08x h%x: %s", sigDma[0], sigDma[1],
+		sigDma[2], viaDma ? "MATCH" : "DIFFER");
 	// the blend tier: the top card at plane alpha 0x80; which rounding of the cpu's matches the display's
 	pl[3].iAlpha = 0x80;
 	if (r == KErrNone)
@@ -934,7 +939,8 @@ static void Fill(STestBuf& aB, TInt aPixels, TUint32 aValue)
 
 // the second diagnosis, after steps showed every DMA plane differs whatever its pipe, format or stage:
 // 1. full-screen solid colours, DMA2 over VIG0 vs the colour on VIG0 alone: values only, no position. "= vig0 #k"
-//    names the colour whose VIG0 picture the DMA2 picture equals (a channel swap shows as another k; -1 none);
+//    names the colour whose VIG0 picture the DMA2 picture equals (a channel swap shows as another k; -1 none); first
+//    with VIG0's CSC op mode as ABL left it (information), then with 0 (counted);
 // 2. the background on DMA2 at full screen over the same background on VIG0, vs VIG0 alone;
 // 3. a solid card at 100,100 over black, against the CPU's card moved by -2..2 px, then resized by -2..2 px;
 // 4. the pipes' and LM_0's registers with DMA2 staged (bonito)
@@ -958,30 +964,37 @@ static void PlaneColors(TInt aHoldS)
 		return;
 		}
 	const TInt W = s.iW, H = s.iH, N = W * H;
-	const TInt KCols = 6;
-	static const TUint32 KCol[KCols] = { 0x808080, 0xff0000, 0x00ff00, 0x0000ff, 0x204080, 0xffffff };
-	static const char* const KColName[KCols] = { "grey", "red", "green", "blue", "204080", "white" };
+	const TInt KCols = 7;
+	static const TUint32 KCol[KCols] = { 0x808080, 0xff0000, 0x00ff00, 0x0000ff, 0x204080, 0xffffff, 0 };
+	static const char* const KColName[KCols] = { "grey", "red", "green", "blue", "204080", "white", "black" };
 	TUint32 dma[KCols][3], vig[KCols][3], a[3], b[3];
 	TNeoDisplayHwPlane p[2];
 	p[0] = s.iPl[0];
 	SetPlane(p[1], full, W, EFalse, 0, 0, W, H, 0, 0, 255);
 	TInt ok = 0, tests = 0;
-	for (TInt c = 0; r == KErrNone && c < KCols; ++c)
+	// pass 0: VIG0's CSC op mode as ABL left it (0x2 on the Pixel), information only; pass 1: 0 (Linux's, the default)
+	for (TInt pass = 0; r == KErrNone && pass < 2; ++pass)
 		{
-		Fill(full, N, 0xff000000 | KCol[c]);
-		Fill(s.iRef, N, 0xff000000 | KCol[c]);
-		if ((r = Shot(p, 2, dma[c], aHoldS)) == KErrNone)
-			r = Shot(&s.iOne, 1, vig[c], 0);
-		}
-	for (TInt c = 0; r == KErrNone && c < KCols; ++c)
-		{
-		TInt k = -1;
-		for (TInt j = 0; j < KCols && k < 0; ++j)
-			if (Same(dma[c], vig[j]))
-				k = j;
-		ok += k == c, ++tests;
-		A64Mon_Say("dpu colors full %s %06x: dma2 %08x/%08x h%x, vig0 %08x/%08x: %s; = vig0 #%d", KColName[c], KCol[c],
-			dma[c][0], dma[c][1], dma[c][2], vig[c][0], vig[c][1], k == c ? "MATCH" : "DIFFER", k);
+		NeoDisplayHw_Option(KNeoDisplayOptVigCsc, pass ? 0 : -1);
+		for (TInt c = 0; r == KErrNone && c < KCols; ++c)
+			{
+			Fill(full, N, 0xff000000 | KCol[c]);
+			Fill(s.iRef, N, 0xff000000 | KCol[c]);
+			if ((r = Shot(p, 2, dma[c], aHoldS)) == KErrNone)
+				r = Shot(&s.iOne, 1, vig[c], aHoldS);
+			}
+		for (TInt c = 0; r == KErrNone && c < KCols; ++c)
+			{
+			TInt k = -1;
+			for (TInt j = 0; j < KCols && k < 0; ++j)
+				if (Same(dma[c], vig[j]))
+					k = j;
+			if (pass)
+				ok += k == c, ++tests;
+			A64Mon_Say("dpu colors %s full %s %06x: dma2 %08x/%08x h%x, vig0 %08x/%08x h%x: %s; = vig0 #%d",
+				pass ? "csc 0" : "csc abl", KColName[c], KCol[c], dma[c][0], dma[c][1], dma[c][2], vig[c][0], vig[c][1],
+				vig[c][2], k == c ? "MATCH" : "DIFFER", k);
+			}
 		}
 	// 2: the background through DMA2 (full screen, stage 2) vs through VIG0
 	p[1] = s.iPl[0];

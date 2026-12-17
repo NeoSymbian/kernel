@@ -550,6 +550,10 @@ static const TUint32 KPipe[KPipes] = { KVig0, KDma0, KDma1, KDma2 };
 static const TUint32 KPipeFlush[KPipes] = { 1u << 0, 1u << 11, 1u << 12, 1u << 24 };
 static TUint8 Order[KPipes] = { EVig0, EDma2, EDma1, EDma0 };	// plane i -> pipe; "dpu planetest steps" permutes it
 static TInt LmOp = -1;										// >= 0: LM_OP_MODE's low bits for the planes (steps)
+// VIG0's 10-bit CSC op mode (+0x1a00: bit 0 enable, bit 1 source is YUV). ABL leaves 0x2 (source-YUV without enable),
+// which changes RGB pixels on VIG0 (Pixel, colors: VIG0's black MISR != 0, red = black); Linux writes 0 for RGB
+const TUint32 KVigCsc = KVig0 + 0x1a00;
+static TInt VigCsc = 0;										// < 0: ABL's ("dpu planetest colors" compares)
 const TUint32 KFlushPlanes = 1u << 0 | 1u << 24 | 1u << 12 | 1u << 11 | 1u << 6 | 1u << 17;	// every pipe + LM_0, CTL
 const TUint32 KBorderOut = 1u << 24;							// CTL_LAYER: the border colour (black) under stage 1
 static const TUint16 KBlend[KPipes] = { 0x20, 0x38, 0x50, 0x68 };	// LM_0 stages 1..4: BLEND_OP, +4 CONST_ALPHA
@@ -560,7 +564,7 @@ static const TUint16 KVigSaved[] = { ESrcSize, ESrcXy, EOutSize, EOutXy, ESrc0, 
 	EPixExtC0, EPixExtC0 + 4, EPixExtC0 + 8, EPixExtC1C2, EPixExtC1C2 + 4, EPixExtC1C2 + 8, EPixExtC3, EPixExtC3 + 4,
 	EPixExtC3 + 8, EMultiRect };
 const TInt KVigSavedN = sizeof(KVigSaved) / sizeof(KVigSaved[0]);
-struct SAbl { TBool iSaved; TUint32 iLayer, iExt, iExt2, iExt3, iLmOp, iBlend[KPipes][2], iVig[KVigSavedN]; };
+struct SAbl { TBool iSaved; TUint32 iLayer, iExt, iExt2, iExt3, iLmOp, iCsc, iBlend[KPipes][2], iVig[KVigSavedN]; };
 static SAbl Abl;
 static TBool CommitKick;										// "dpu planetest kick": the command-mode commit
 
@@ -613,6 +617,7 @@ static void ProgramPlanes(TAny* aArg)
 		Ctl(0, ELayerLm0) = Abl.iLayer, Ctl(0, ELayerExtLm0) = Abl.iExt;
 		Ctl(0, ELayerExt2Lm0) = Abl.iExt2, Ctl(0, ELayerExt3Lm0) = Abl.iExt3;
 		R(KLm0 + ELmOpMode) = Abl.iLmOp;
+		R(KVigCsc) = Abl.iCsc;
 		return;
 		}
 	TUint32 layer = KBorderOut, ext2 = 0;
@@ -630,6 +635,7 @@ static void ProgramPlanes(TAny* aArg)
 			}
 		}
 	R(KLm0 + ELmOpMode) = LmOp < 0 ? Abl.iLmOp : (Abl.iLmOp & 0xc0000000) | (TUint32)LmOp;
+	R(KVigCsc) = VigCsc < 0 ? Abl.iCsc : (TUint32)VigCsc;		// plane 0 is always VIG0, and RGB
 	Ctl(0, ELayerLm0) = layer, Ctl(0, ELayerExtLm0) = 0, Ctl(0, ELayerExt2Lm0) = ext2, Ctl(0, ELayerExt3Lm0) = 0;
 	}
 
@@ -660,6 +666,7 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 		{
 		Abl.iLayer = Ctl(0, ELayerLm0), Abl.iExt = Ctl(0, ELayerExtLm0);
 		Abl.iExt2 = Ctl(0, ELayerExt2Lm0), Abl.iExt3 = Ctl(0, ELayerExt3Lm0), Abl.iLmOp = R(KLm0 + ELmOpMode);
+		Abl.iCsc = R(KVigCsc);
 		for (TInt k = 0; k < KPipes; ++k)
 			Abl.iBlend[k][0] = R(KLm0 + KBlend[k]), Abl.iBlend[k][1] = R(KLm0 + KBlend[k] + 4);
 		for (TInt k = 0; k < KVigSavedN; ++k)
@@ -689,6 +696,7 @@ TInt NeoDisplayHw_Signature(TUint32* aSig)						// LM_0's MISR, twice; underrun 
 	TUint32 intf[2];
 	TInt frames = 0, r = MisrRead(aSig, intf, frames);
 	aSig[2] = (R(KTop + EIntrStatus) & KUnderrun ? 1 : 0) | (R(KVbif + EXinPndErr) ? 2 : 0) |
+		(R(KLm0 + ELmMisrCtrl) & KMisrDone ? 0 : 8) |
 		(R(KVbif + EXinSrcErr) ? 4 : 0);
 	return r;
 	}
@@ -712,6 +720,9 @@ TInt NeoDisplayHw_Option(TInt aKey, TInt aValue)
 		}
 	case KNeoDisplayOptLmOp:
 		LmOp = aValue < 0 ? -1 : aValue & 0x7ff;
+		return KErrNone;
+	case KNeoDisplayOptVigCsc:
+		VigCsc = aValue < 0 ? -1 : aValue & 3;
 		return KErrNone;
 	case KNeoDisplayOptDump:
 		DumpPipes();

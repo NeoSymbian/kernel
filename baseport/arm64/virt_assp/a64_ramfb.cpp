@@ -187,7 +187,7 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	return KErrNone;
 	}
 
-TInt NeoDisplayHw_Signature(TUint32* aSig)						// FNV-1a over the visible pixels, twice
+TInt NeoDisplayHw_Signature(TUint32* aSig)						// FNV-1a over the visible pixels, twice; no health
 	{
 	const TUint8* fb = (const TUint8*)A64_FbLinear();
 	if (!fb)
@@ -199,7 +199,7 @@ TInt NeoDisplayHw_Signature(TUint32* aSig)						// FNV-1a over the visible pixel
 		for (TInt x = 0; x < A64_FbWidth; ++x)
 			h = (h ^ (row[x] & 0xffffff)) * 16777619u;			// the X byte isn't shown
 		}
-	aSig[0] = aSig[1] = h;
+	aSig[0] = aSig[1] = h, aSig[2] = 0;
 	return KErrNone;
 	}
 

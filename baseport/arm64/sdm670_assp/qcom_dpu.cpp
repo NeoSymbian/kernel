@@ -22,8 +22,9 @@
 //                           autorefresh back on). mask: the flush bits (default VIG0 only)
 //   dpu misr                CRCs of LM_0's and INTF_1's output (MISR) over two frames
 //   dpu fliptest [kick]     buffers 1 and 2 alternated 120 times; latch latency, frames, mid-frame latches
-//   dpu planetest [kick] [secs]   DP3 (d_display.cpp): a 4-plane commit vs the CPU's picture of it on VIG0, by MISR;
-//                           kick: commit the command-mode way (autorefresh off, FLUSH + START) instead of under autorefresh
+//   dpu planetest [kick] [steps] [secs]   DP3 (d_display.cpp): a 4-plane commit vs the CPU's picture of it on VIG0, by
+//                           MISR; kick: commit the command-mode way (autorefresh off, FLUSH + START), not under
+//                           autorefresh; steps: the diagnosis (one plane at a time, each pipe, format, crop, position, z)
 // DP3: NeoDisplayHw_Commit stacks up to 4 planes on LM_0: VIG0, DMA2, DMA1, DMA0 at blend stages 1..4.
 // Facts (offsets, bits, the order of the command-mode kick and of turning autorefresh off) from Linux
 // drivers/gpu/drm/msm/disp/dpu1 (dpu_hw_{sspp,ctl,pingpong,lm,intf,vbif,util}.c, dpu_encoder_phys_cmd.c); the code is
@@ -49,7 +50,7 @@ enum { ESrcSize = 0, ESrcXy = 0x08, EOutSize = 0x0c, EOutXy = 0x10, ESrc0 = 0x14
 	EUnpack = 0x34, EOpMode = 0x38, EPixExtC0 = 0x100, EPixExtC1C2 = 0x110, EPixExtC3 = 0x120, EMultiRect = 0x170 };	// SSPP
 enum { ETeEn = 0, ESyncVsync = 4, EIntCount = 0x14, ERdPtrIrq = 0x20, EWrPtrIrq = 0x24, ELineCount = 0x2c,
 	EAutoRefresh = 0x30 };										// pingpong
-enum { ELmMisrCtrl = 0x310, ELmMisrSig = 0x314, EIntfMisrCtrl = 0x180, EIntfMisrSig = 0x184 };
+enum { ELmOpMode = 0, ELmMisrCtrl = 0x310, ELmMisrSig = 0x314, EIntfMisrCtrl = 0x180, EIntfMisrSig = 0x184 };
 enum { EVbifVersion = 0, EXinPndErr = 0x190, EXinSrcErr = 0x194, EXinHalt1 = 0x204 };
 const TUint32 KPpDone = 1u << 8, KRdPtr = 1u << 12, KUnderrun = 1u << 26;	// INTR: PP_0 done/rd_ptr, INTF_1 underrun
 const TUint32 KWrPtr = 1u << 16, KArDone = 1u << 20;			// INTR: PP_0 wr_ptr, autorefresh done
@@ -508,8 +509,11 @@ TInt NeoDisplayHw_Restore()									// the splash back; KErrNone once it latched
 // shortcut: VIG1 isn't used (its QSEED3 scaler state is unknown) and VIG0 must show a full-screen crop 1:1 (its scaler
 // stays as ABL set it for 1080x2160); program QSEED3 when DP5's video plane needs scaling.
 const TInt KPipes = 4;
-static const TUint32 KPipe[KPipes] = { KVig0, KDma2, KDma1, KDma0 };
-static const TUint32 KPipeFlush[KPipes] = { 1u << 0, 1u << 24, 1u << 12, 1u << 11 };
+enum { EVig0, EDma0, EDma1, EDma2 };							// pipe ids
+static const TUint32 KPipe[KPipes] = { KVig0, KDma0, KDma1, KDma2 };
+static const TUint32 KPipeFlush[KPipes] = { 1u << 0, 1u << 11, 1u << 12, 1u << 24 };
+static TUint8 Order[KPipes] = { EVig0, EDma2, EDma1, EDma0 };	// plane i -> pipe; "dpu planetest steps" permutes it
+static TInt LmOp = -1;										// >= 0: LM_OP_MODE's low bits for the planes (steps)
 const TUint32 KFlushPlanes = 1u << 0 | 1u << 24 | 1u << 12 | 1u << 11 | 1u << 6 | 1u << 17;	// every pipe + LM_0, CTL
 const TUint32 KBorderOut = 1u << 24;							// CTL_LAYER: the border colour (black) under stage 1
 static const TUint16 KBlend[KPipes] = { 0x20, 0x38, 0x50, 0x68 };	// LM_0 stages 1..4: BLEND_OP, +4 CONST_ALPHA
@@ -520,7 +524,7 @@ static const TUint16 KVigSaved[] = { ESrcSize, ESrcXy, EOutSize, EOutXy, ESrc0, 
 	EPixExtC0, EPixExtC0 + 4, EPixExtC0 + 8, EPixExtC1C2, EPixExtC1C2 + 4, EPixExtC1C2 + 8, EPixExtC3, EPixExtC3 + 4,
 	EPixExtC3 + 8, EMultiRect };
 const TInt KVigSavedN = sizeof(KVigSaved) / sizeof(KVigSaved[0]);
-struct SAbl { TBool iSaved; TUint32 iLayer, iExt, iExt2, iExt3, iBlend[KPipes][2], iVig[KVigSavedN]; };
+struct SAbl { TBool iSaved; TUint32 iLayer, iExt, iExt2, iExt3, iLmOp, iBlend[KPipes][2], iVig[KVigSavedN]; };
 static SAbl Abl;
 static TBool CommitKick;										// "dpu planetest kick": the command-mode commit
 
@@ -572,22 +576,24 @@ static void ProgramPlanes(TAny* aArg)
 			R(KLm0 + KBlend[k]) = Abl.iBlend[k][0], R(KLm0 + KBlend[k] + 4) = Abl.iBlend[k][1];
 		Ctl(0, ELayerLm0) = Abl.iLayer, Ctl(0, ELayerExtLm0) = Abl.iExt;
 		Ctl(0, ELayerExt2Lm0) = Abl.iExt2, Ctl(0, ELayerExt3Lm0) = Abl.iExt3;
+		R(KLm0 + ELmOpMode) = Abl.iLmOp;
 		return;
 		}
 	TUint32 layer = KBorderOut, ext2 = 0;
 	for (TInt i = 0; i < c.iCount; ++i)
 		{
-		Pipe(KPipe[i], c.iPlanes[i]);
+		Pipe(KPipe[Order[i]], c.iPlanes[i]);
 		Blend(i, c.iPlanes[i]);
 		TUint32 v = i + 2;										// stage i + 1; a field holds stage + 1 (1: the base)
-		switch (i)
+		switch (Order[i])
 			{
-		case 0: layer |= v; break;							// VIG0 bits 0-2
-		case 1: ext2 |= v; break;								// DMA2: CTL_LAYER_EXT2 bits 0-3
-		case 2: layer |= v << 21; break;						// DMA1 bits 21-23
-		default: layer |= v << 18; break;						// DMA0 bits 18-20
+		case EVig0: layer |= v; break;						// VIG0 bits 0-2
+		case EDma0: layer |= v << 18; break;					// DMA0 bits 18-20
+		case EDma1: layer |= v << 21; break;					// DMA1 bits 21-23
+		default: ext2 |= v; break;							// DMA2: CTL_LAYER_EXT2 bits 0-3
 			}
 		}
+	R(KLm0 + ELmOpMode) = LmOp < 0 ? Abl.iLmOp : (Abl.iLmOp & 0xc0000000) | (TUint32)LmOp;
 	Ctl(0, ELayerLm0) = layer, Ctl(0, ELayerExtLm0) = 0, Ctl(0, ELayerExt2Lm0) = ext2, Ctl(0, ELayerExt3Lm0) = 0;
 	}
 
@@ -617,7 +623,7 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	if (!Abl.iSaved)
 		{
 		Abl.iLayer = Ctl(0, ELayerLm0), Abl.iExt = Ctl(0, ELayerExtLm0);
-		Abl.iExt2 = Ctl(0, ELayerExt2Lm0), Abl.iExt3 = Ctl(0, ELayerExt3Lm0);
+		Abl.iExt2 = Ctl(0, ELayerExt2Lm0), Abl.iExt3 = Ctl(0, ELayerExt3Lm0), Abl.iLmOp = R(KLm0 + ELmOpMode);
 		for (TInt k = 0; k < KPipes; ++k)
 			Abl.iBlend[k][0] = R(KLm0 + KBlend[k]), Abl.iBlend[k][1] = R(KLm0 + KBlend[k] + 4);
 		for (TInt k = 0; k < KVigSavedN; ++k)
@@ -626,9 +632,10 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 		}
 	// flush LM_0, the CTL and only the pipes this commit stages (VIG0 for ABL's setup): a pipe dropped from the mixer
 	// never takes its flush bit, which then blocks every later commit (Pixel: FLUSH stuck at the DMA bits)
-	TUint32 mask = 1u << 6 | 1u << 17 | KPipeFlush[0];
+	TUint32 mask = 1u << 6 | 1u << 17 | KPipeFlush[EVig0];
 	for (TInt i = 1; i < aCount; ++i)
-		mask |= KPipeFlush[i];
+		mask |= KPipeFlush[Order[i]];
+	R(KTop + EIntrClear) = KUnderrun;							// Signature reports an underrun since this commit
 	SCommit c = { aPlanes, aCount };
 	TInt r = Latch(ProgramPlanes, &c, CommitKick, mask, f);
 	TInt ar = ArOn();											// after a kick (else nothing to do)
@@ -639,13 +646,40 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	return r;
 	}
 
-TInt NeoDisplayHw_Signature(TUint32* aSig)						// LM_0's MISR, twice
+TInt NeoDisplayHw_Signature(TUint32* aSig)						// LM_0's MISR, twice; underrun and VBIF errors
 	{
 	if (IrqUsers)
 		return KErrInUse;										// the interrupt would clear the pp_done it polls
 	TUint32 intf[2];
-	TInt frames = 0;
-	return MisrRead(aSig, intf, frames);
+	TInt frames = 0, r = MisrRead(aSig, intf, frames);
+	aSig[2] = (R(KTop + EIntrStatus) & KUnderrun ? 1 : 0) | (R(KVbif + EXinPndErr) ? 2 : 0) |
+		(R(KVbif + EXinSrcErr) ? 4 : 0);
+	return r;
+	}
+
+TInt NeoDisplayHw_Option(TInt aKey, TInt aValue)
+	{
+	switch (aKey)
+		{
+	case KNeoDisplayOptInfo:
+		return (TInt)(R(KLm0 + ELmOpMode) & 0x7fffffff);
+	case KNeoDisplayOptPipes:									// nibble i: plane i's pipe (0 VIG0, 1-3 DMA0-2); 0 = default
+		{
+		TUint32 v = aValue ? (TUint32)aValue : 0x1230, seen = 0;
+		for (TInt i = 0; i < KPipes; ++i)
+			seen |= 1u << ((v >> 4 * i) & 0xf);
+		if ((v & 0xf) != EVig0 || seen != 0xf || v >> 16)
+			return KErrArgument;
+		for (TInt i = 0; i < KPipes; ++i)
+			Order[i] = (TUint8)((v >> 4 * i) & 0xf);
+		return KErrNone;
+		}
+	case KNeoDisplayOptLmOp:
+		LmOp = aValue < 0 ? -1 : aValue & 0x7ff;
+		return KErrNone;
+	default:
+		return KErrNotSupported;
+		}
 	}
 
 static void IrqProbe(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
@@ -728,11 +762,12 @@ void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		FlipTest(aArgc >= 3 && Eq(aArg[2], "kick"));
 	else if (Eq(aArg[1], "planetest"))
 		{
-		CommitKick = aArgc >= 3 && Eq(aArg[2], "kick");
+		for (TInt i = 2; i < aArgc; ++i)
+			CommitKick |= Eq(aArg[i], "kick");
 		NeoDisplay_Monitor(aArgc, aArg, aNum);
 		CommitKick = EFalse;
 		}
 	else
 		A64Mon_Say("dpu [irq [src <bit>] | vsynctest | presenttest [n] | buf <n> | flip <phys> [kick] [mask <hex>] | misr"
-			" | fliptest [kick] | planetest [kick] [secs]]");
+			" | fliptest [kick] | planetest [kick] [steps] [secs]]");
 	}

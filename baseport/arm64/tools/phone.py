@@ -404,7 +404,7 @@ def _main(argv):
         r = fastboot("getvar", "product")
         if not r or f"product: {product}" not in (r.stdout + r.stderr):
             raise SystemExit(f"not the {product}: {r and r.stderr!r}")
-        r = fastboot("boot", img, timeout=60)
+        r = fastboot("boot", img, timeout=600)  # never kill fastboot mid-download: it wedges ABL until a power reset
         if not r or r.returncode:
             raise SystemExit(f"fastboot boot failed: {r and r.stderr}")
         port = find_port(60, device=connection.device, override=connection.monitor_port)

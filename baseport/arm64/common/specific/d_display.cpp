@@ -326,11 +326,9 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 		hw[i].iFlags = p.iFlags & KNeoDisplayPlanePremultiplied;
 		bufs |= 1u << p.iBuffer;
 		}
-	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
-	TBool busy = Pending != 0;
-	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
-	if (busy)
-		return KErrNotReady;
+	// DP4 (dp4-miss): cleaned before the busy check, so a caller can clean while the last commit is still in flight
+	// (KErrNotReady: cleaned, not committed) and commit with no clean right after it lands, inside the short gap
+	// between the frame report and the next latch
 	for (TUint32 i = 0; i < aC.iCount; ++i)
 		{
 		const TNeoDisplayRect& c = aC.iPlanes[i].iClean;
@@ -341,6 +339,11 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 			Clean(Bufs[aC.iPlanes[i].iBuffer], r);
 			}
 		}
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	TBool busy = Pending != 0;
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (busy)
+		return KErrNotReady;
 	TInt r = NeoDisplayHw_Planes(hw, aC.iCount);
 	if (r != KErrNone)
 		return r;

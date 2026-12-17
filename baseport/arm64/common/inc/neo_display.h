@@ -40,7 +40,8 @@ enum TNeoDisplayControl
 	ENeoDisplayCommit,										// DP4, with KNeoDisplayCapPlanes: TNeoDisplayCommit: in iCount, iPlanes;
 															// out iSerial. A plane stack instead of one buffer, shown and
 															// counted like a Present (the same serials; KErrNotReady while the
-															// last Present or Commit isn't on screen). The next Present after
+															// last Present or Commit isn't on screen, with the iClean
+															// rectangles already cleaned: retry with them empty). The next Present after
 															// a Commit shows that buffer alone again. KErrArgument: a bad
 															// count, buffer, format, alpha, or a plane off the screen
 	};

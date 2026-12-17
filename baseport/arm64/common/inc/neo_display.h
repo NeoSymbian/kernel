@@ -64,6 +64,7 @@ const TUint32 KNeoDisplayCapVsyncIrq = 0x1;					// frame boundaries come from th
 const TUint32 KNeoDisplayCapScanout = 0x2;					// Present scans the buffer out (else the driver copies its damage)
 const TUint32 KNeoDisplayCapImport = 0x4;					// ENeoDisplayBufferImport works
 const TUint32 KNeoDisplayCapPlanes = 0x8;					// ENeoDisplayCommit works (DP4), up to iPlanes planes
+const TUint32 KNeoDisplayCapCleanFirst = 0x10;				// a Commit's KErrNotReady has cleaned its iClean (dp4-miss)
 
 struct TNeoDisplayInfo
 	{

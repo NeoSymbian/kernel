@@ -463,7 +463,8 @@ TInt DNeoDisplayChannel::Control(TInt aFunction, TAny* a1)
 	case ENeoDisplayGetInfo:
 		{
 		TNeoDisplayInfo i = { Hw.iWidth, Hw.iHeight, Hw.iWidth * 4, KNeoDisplayFormatXrgb8888, Hw.iRefreshMilliHz,
-			Hw.iCaps & KNeoDisplayCapPlanes ? (TUint32)KNeoDisplayMaxPlanes : 1, Hw.iCaps | KNeoDisplayCapImport,
+			Hw.iCaps & KNeoDisplayCapPlanes ? (TUint32)KNeoDisplayMaxPlanes : 1, Hw.iCaps | KNeoDisplayCapImport |
+			(Hw.iCaps & KNeoDisplayCapPlanes ? KNeoDisplayCapCleanFirst : 0),
 			KNeoDisplayMaxBuffers };
 		kumemput32(a1, &i, sizeof(i));
 		return KErrNone;

@@ -9,7 +9,10 @@
 // Mesa's MIT register files (a6xx_gmu.xml, a6xx.xml); the code is ours. Register addresses below are physical.
 // Every RPMh address the GMU gets (its PDC's sleep/wake commands, the bandwidth table) comes from the command DB:
 // Linux writes sdm845's as constants; both are logged.
-// shortcut: polled (the hfi/gmu interrupts, SPI 304/305, stay masked); no stop or recovery (GX5); no DCVS (GX6).
+// GX5: GX off and on again while the GMU runs (Gmu_GxOff/On: the slumber and boot OOBs), for qcom_adreno.cpp's idle
+// collapse and its recovery's GX power cycle.
+// shortcut: polled (the hfi/gmu interrupts, SPI 304/305, stay masked); no DCVS (GX6); the GMU itself is never stopped
+// or rebooted (Linux stops it, its RSC and HFI at each suspend and boots it warm again): a hung GMU needs a reboot.
 #include <kernel/kern_priv.h>
 #include <kernel/cache.h>
 #include <platform.h>
@@ -34,7 +37,7 @@ enum {
 	EHfiSfrAddr = 0x507e608, EHfiQtblInfo = 0x507e610, EHfiQtblAddr = 0x507e614, EHfiCtrlInit = 0x507e618,
 	EG2hClr = 0x507e644, EG2hInfo = 0x507e648, EG2hMask = 0x507e64c, EH2gSet = 0x507e650, EGeneral7 = 0x507e730,
 	EAoIntClr = 0x508ec10, EAoIntStatus = 0x508ec14, EAoIntMask = 0x508ec18, EAoFenceCtrl = 0x508ec40,
-	EAhbFenceRange0 = 0x508ec44 };
+	EAhbFenceRange0 = 0x508ec44, EPwrCntEnable = 0x507e100, EGxGdscr = 0x509100c };
 const TUint32 KRscc = 0x508d000;								// the GMU's RSC (GMU base + 0x23000)
 enum { ERsccStatus0 = 0x10, ERsccSeqStart = 0x20, ERsccMatchLo = 0x24, ERsccMatchHi = 0x28, ERsccSlaveId = 0x2c,
 	ERsccHiddenTcs = 0x34, ERsccOverrideStart = 0x400, ERsccSeqMem = 0x600 };
@@ -507,6 +510,58 @@ static TInt Boot(const TNeoGpuFw& aFw)
 	return KErrNone;
 	}
 
+// ---- GX5: GX off and on with the GMU up (legacy GMU at idle level ACTIVE: the CPU owns SPTPRAC). Linux a6xx_gmu.c:
+// a6xx_gmu_notify_slumber, a6xx_gmu_gfx_rail_on, a6xx_sptprac_enable/disable.
+void Gmu_SptpracOn()
+	{
+	R(ESptpracPowerControl) = 0x778000;
+	if (!Poll(ESptpracStatus, 0x38, 0x28, 1000))
+		Kern::Printf("[gmu] sptprac: not on, status %08x", (TUint32)R(ESptpracStatus));
+	}
+
+static TUint32 GxOffs, GxOns;
+
+TInt Gmu_GxOff()												// the GPU idle, its bus drained (qcom_adreno.cpp)
+	{
+	if (Step != 4)
+		return KErrNotReady;
+	OobClear(EOobGpu);											// the CPU no longer holds GX on
+	R(EPwrCntEnable) = 0;										// a counting power counter keeps the GMU busy
+	R(EGxGdscr) |= 1u << 11;									// retention, then SPTPRAC off
+	R(ESptpracPowerControl) = 0x778001;
+	TBool sptp = Poll(ESptpracStatus, 4, 4, 10000);
+	R(EBootSlumberOption) = 1;
+	TInt r = Oob(EOobBootSlumber);
+	OobClear(EOobBootSlumber);
+	TUint32 state = R(ERpmhPowerState);
+	if (r == KErrNone && state != 0xf)
+		r = KErrTimedOut;										// the GMU didn't slumber
+	R(EAoFenceCtrl) = 0;										// the AHB fence back in allow mode
+	++GxOffs;
+	Kern::Printf("[gmu] gx off %d: sptprac %s, rpmh state %x, gx gdscr %08x -> %d", GxOffs, sptp ? "off" : "NOT off",
+		state, (TUint32)R(EGxGdscr), r);
+	return r;
+	}
+
+TInt Gmu_GxOn()												// as Boot's step 3; qcom_adreno.cpp clears BOOT_SLUMBER
+	{
+	if (Step != 4)
+		return KErrNotReady;
+	R(EBootSlumberOption) = 0;
+	R(EGxVoteIdx) = GxVote[GxLevels - 1] & 0xff;
+	R(EMxVoteIdx) = (GxVote[GxLevels - 1] >> 8) & 0xff;
+	TInt r = Oob(EOobBootSlumber);
+	if (r == KErrNone)
+		{
+		Gmu_SptpracOn();
+		r = Oob(EOobGpu);										// GX held on again while the CPU uses it
+		}
+	++GxOns;
+	Kern::Printf("[gmu] gx on %d: rpmh state %x, gx gdscr %08x -> %d", GxOns, (TUint32)R(ERpmhPowerState),
+		(TUint32)R(EGxGdscr), r);
+	return r;
+	}
+
 // ---- the NeoGpu LDD's hook (neo_gpu_hw.h)
 TInt NeoGpuHw_Probe() { return KErrNone; }
 
@@ -518,7 +573,7 @@ TInt NeoGpuHw_Start(const TNeoGpuFw& aFw)
 	if (Step == 4)
 		return KErrNone;
 	if (Step)
-		return Error ? Error : KErrInUse;						// a failed boot stays failed until GX5's recovery
+		return Error ? Error : KErrInUse;						// shortcut: a failed boot stays failed until a reboot
 	Error = 0;
 	TInt r = KErrNone, x;
 	XTRAP(x, XT_DEFAULT, r = Boot(aFw));						// a refused register (a hypervisor's abort) fails the boot
@@ -571,11 +626,11 @@ TInt NeoGpuHw_Param(TUint32 aParam, TUint64& aValue)
 	}
 
 // ---- the monitor's "gpu" (each line < 256 bytes)
-void Gpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64*)
+void Gpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	{
 	if (aArgc >= 2)
 		{
-		Adreno_Monitor(aArgc, aArg, KeptFw, Step == 4);			// gpu cp, gpu selftest (qcom_adreno.cpp, GX3)
+		Adreno_Monitor(aArgc, aArg, aNum, KeptFw, Step == 4);	// gpu cp|selftest|hang|stress|idle (qcom_adreno.cpp)
 		return;
 		}
 	static const char* const KSteps[] = { "off (GPUINIT starts it)", "powering", "gmu booting", "gx on, hfi", "running" };

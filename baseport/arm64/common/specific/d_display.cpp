@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// d_display.cpp -- the NeoDisplay LDD (docs hardware/display.md DP2, uAPI neo_display.h), generic: one channel at a
+// time for the screen's owner, installed at boot like the GPU LDD (d_gpu.cpp). The board's display sits behind
+// neo_display_hw.h (bonito: qcom_dpu.cpp, QEMU virt: a64_ramfb.cpp); the weak defaults here say there is none.
+// Frame boundaries come from the board (NeoDisplay_Frame, interrupt context); a DFC on DfcQue1 completes the waiters.
+#include <kernel/kern_priv.h>
+#include <kernel/cache.h>
+#include "neo_display.h"
+#include "neo_display_hw.h"
+#include "a64_dbgmon.h"
+
+__attribute__((weak)) TInt NeoDisplayHw_Info(TNeoDisplayHwInfo&) { return KErrNotSupported; }
+__attribute__((weak)) TInt NeoDisplayHw_Vsync(TBool) { return KErrNotSupported; }
+__attribute__((weak)) void NeoDisplayHw_Present(TPhysAddr, TLinAddr, TUint32, const TNeoDisplayRect&) {}
+__attribute__((weak)) TInt NeoDisplayHw_Restore() { return KErrNone; }
+
+struct SBuf { DChunk* iChunk; TLinAddr iKern; TPhysAddr iPhys; TUint32 iStride; TBool iImported; };
+struct SWaiter { TClientDataRequest<TNeoDisplayFrame>* iReq; DThread* iThread; TUint64 iFrame; TUint32 iSerial;
+	TBool iArmed; };
+
+static TNeoDisplayHwInfo Hw;
+static DMutex* TheLock;										// thread-context state: TheOwner, Bufs, Present
+static const TAny* TheOwner;									// the open channel or the monitor's test; NULL: boot framebuffer
+static SBuf Bufs[KNeoDisplayMaxBuffers];
+static TSpinLock FrameLock(TSpinLock::EOrderGenericIrqHigh0);	// below: shared with NeoDisplay_Frame
+static TUint64 Frames, FrameTs;
+static TUint32 Serial, Pending, Shown;						// last handed out, in flight (0: none), on screen (0: none)
+static TInt PendingBuf = -1, ShownBuf = -1;
+static SWaiter VsyncW, PresentedW;
+struct STest { TBool iOn; TInt iN; TUint64 iLast, iMin, iMax, iSum; TInt iOff; };	// vsynctest's intervals
+static STest Test;
+
+static void FrameDfcFn(TAny*);
+static TDfc FrameDfc(FrameDfcFn, NULL, 1);
+
+static TUint64 Ns(TUint64 aTs)
+	{
+	TUint64 f = NKern::TimestampFrequency();
+	return aTs / f * 1000000000ull + aTs % f * 1000000000ull / f;
+	}
+
+void NeoDisplay_Frame(TUint64 aTimestamp, TBool aLatched)
+	{
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	if (Test.iOn && Test.iLast)								// intervals between frames seen during the test only
+		{
+		TUint64 d = aTimestamp - Test.iLast;
+		Test.iMin = Test.iN ? Min(Test.iMin, d) : d;
+		Test.iMax = Max(Test.iMax, d);
+		Test.iSum += d;
+		TUint64 us = d * 1000000 / NKern::TimestampFrequency();
+		Test.iOff += us < 16200 || us > 17200;				// 60 Hz is 16667 us
+		++Test.iN;
+		}
+	if (Test.iOn)
+		Test.iLast = aTimestamp;
+	++Frames;
+	FrameTs = aTimestamp;
+	if (aLatched && Pending)
+		{
+		Shown = Pending, ShownBuf = PendingBuf;
+		Pending = 0, PendingBuf = -1;
+		}
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (NKern::CurrentContext() == NKern::EThread)
+		FrameDfc.Enque();
+	else
+		FrameDfc.Add();
+	}
+
+static void Snapshot(TNeoDisplayFrame& aF)					// FrameLock held
+	{
+	aF.iFrame = Frames;
+	aF.iTimeNs = FrameTs;									// raw; Ns() outside the lock
+	aF.iSerial = Shown;
+	aF.iPad = 0;
+	}
+
+// aThread: the waiter's thread, taken under FrameLock as it was disarmed (once the request completes, its thread can
+// arm it again at once)
+static void Complete(SWaiter& aW, DThread* aThread, const TNeoDisplayFrame& aF, TInt aReason)
+	{
+	aW.iReq->Data() = aF;
+	aW.iReq->Data().iTimeNs = Ns(aF.iTimeNs);
+	Kern::QueueRequestComplete(aThread, aW.iReq, aReason);
+	aThread->AsyncClose();
+	}
+
+static void FrameDfcFn(TAny*)
+	{
+	TNeoDisplayFrame f;
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	Snapshot(f);
+	TBool v = VsyncW.iArmed && Frames >= VsyncW.iFrame;
+	TBool p = PresentedW.iArmed && Shown && (TInt)(Shown - PresentedW.iSerial) >= 0;
+	DThread* vt = VsyncW.iThread;
+	DThread* pt = PresentedW.iThread;
+	VsyncW.iArmed = VsyncW.iArmed && !v;
+	PresentedW.iArmed = PresentedW.iArmed && !p;
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (v)
+		Complete(VsyncW, vt, f, KErrNone);
+	if (p)
+		Complete(PresentedW, pt, f, KErrNone);
+	}
+
+static void Cancel(SWaiter& aW)								// thread context
+	{
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	TBool armed = aW.iArmed;
+	DThread* t = aW.iThread;
+	aW.iArmed = EFalse;
+	TNeoDisplayFrame f;
+	Snapshot(f);
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (armed)
+		Complete(aW, t, f, KErrCancel);
+	}
+
+static TInt Arm(SWaiter& aW, TRequestStatus* aStatus, TAny* aFrame, TBool aPresented)	// client thread
+	{
+	TNeoDisplayFrame in;
+	kumemget32(&in, aFrame, sizeof(in));
+	TInt r = aW.iReq->SetStatus(aStatus);
+	if (r != KErrNone)
+		return r;												// still busy: KErrInUse
+	aW.iReq->SetDestPtr(aFrame);
+	DThread* t = &Kern::CurrentThread();
+	NKern::ThreadEnterCS();
+	t->Open();
+	NKern::ThreadLeaveCS();
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	TBool busy = aW.iArmed;
+	if (!busy)
+		{
+		aW.iThread = t;
+		aW.iFrame = Frames + 1;
+		aW.iSerial = in.iSerial;
+		aW.iArmed = ETrue;
+		}
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (busy)
+		{
+		NKern::ThreadEnterCS();
+		t->Close(NULL);
+		NKern::ThreadLeaveCS();
+		aW.iReq->Reset();
+		return KErrInUse;
+		}
+	if (aPresented)
+		FrameDfc.Enque();										// already on screen: complete at once
+	return KErrNone;
+	}
+
+// ---- buffers and presents (TheLock held, in a critical section)
+
+static TInt FreeSlot()
+	{
+	for (TInt i = 0; i < KNeoDisplayMaxBuffers; ++i)
+		if (!Bufs[i].iChunk)
+			return i;
+	return KErrOverflow;
+	}
+
+// a contiguous cached shared chunk; aThread: open a handle in its process (NULL: kernel only, the monitor's test)
+static TInt AllocLocked(DThread* aThread, TNeoDisplayBuffer& aB)
+	{
+	if (aB.iFormat && aB.iFormat != KNeoDisplayFormatXrgb8888)
+		return KErrNotSupported;
+	TInt id = FreeSlot();
+	if (id < 0)
+		return id;
+	TUint32 stride = Hw.iWidth * 4, size = Kern::RoundToPageSize(stride * Hw.iHeight);
+	TChunkCreateInfo info;
+	info.iType = TChunkCreateInfo::ESharedKernelMultiple;
+	info.iMaxSize = size;
+	info.iMapAttr = EMapAttrCachedMax;
+	info.iOwnsMemory = ETrue;
+	DChunk* chunk = NULL;
+	TLinAddr kern = 0;
+	TUint32 attr = 0, phys = 0;
+	TInt r = Kern::ChunkCreate(info, chunk, kern, attr);
+	if (r == KErrNone)
+		r = Kern::ChunkCommitContiguous(chunk, 0, size, phys);
+	if (r == KErrNone)
+		{
+		memclr((TAny*)kern, size);								// never show another process's old pages
+		Cache::SyncMemoryBeforeDmaWrite(kern, size);
+		}
+	TInt h = r == KErrNone && aThread ? Kern::MakeHandleAndOpen(aThread, chunk, EOwnerProcess) : r;
+	if (h < 0)
+		{
+		if (chunk)
+			Kern::ChunkClose(chunk);
+		return h;
+		}
+	Bufs[id].iChunk = chunk, Bufs[id].iKern = kern, Bufs[id].iPhys = phys, Bufs[id].iStride = stride;
+	Bufs[id].iImported = EFalse;
+	aB.iId = id, aB.iChunk = h, aB.iOffset = 0, aB.iStride = stride, aB.iSize = stride * Hw.iHeight;
+	aB.iFormat = KNeoDisplayFormatXrgb8888, aB.iFlags = 0, aB.iPad = 0;
+	return KErrNone;
+	}
+
+static TInt ImportLocked(TNeoDisplayBuffer& aB)
+	{
+	if (aB.iFormat && aB.iFormat != KNeoDisplayFormatXrgb8888)
+		return KErrNotSupported;
+	if (aB.iStride < Hw.iWidth * 4 || (aB.iStride & 3) || aB.iStride > 0x10000 || (aB.iOffset & 3))
+		return KErrArgument;
+	TInt id = FreeSlot();
+	if (id < 0)
+		return id;
+	DChunk* chunk = Kern::OpenSharedChunk(&Kern::CurrentThread(), aB.iChunk, EFalse);
+	if (!chunk)
+		return KErrBadHandle;
+	TLinAddr kern = 0;
+	TUint32 attr = 0, phys = 0, size = aB.iStride * Hw.iHeight;
+	TInt r = Kern::ChunkPhysicalAddress(chunk, aB.iOffset, size, kern, attr, phys);
+	if (r != KErrNone)											// 1: not contiguous; or not committed / too small
+		{
+		Kern::ChunkClose(chunk);
+		return r > 0 ? KErrNotSupported : r;
+		}
+	Bufs[id].iChunk = chunk, Bufs[id].iKern = kern, Bufs[id].iPhys = phys, Bufs[id].iStride = aB.iStride;
+	Bufs[id].iImported = ETrue;
+	aB.iId = id, aB.iSize = size, aB.iFormat = KNeoDisplayFormatXrgb8888, aB.iFlags = 0, aB.iPad = 0;
+	return KErrNone;
+	}
+
+static TInt FreeLocked(TUint32 aId)
+	{
+	if (aId >= (TUint32)KNeoDisplayMaxBuffers || !Bufs[aId].iChunk)
+		return KErrArgument;
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	TBool busy = (TInt)aId == ShownBuf || (TInt)aId == PendingBuf;
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (busy)
+		return KErrInUse;
+	Kern::ChunkClose(Bufs[aId].iChunk);						// the caller's handle keeps its own reference
+	memclr(&Bufs[aId], sizeof(SBuf));
+	return KErrNone;
+	}
+
+static TInt PresentLocked(TUint32 aId, TNeoDisplayRect aD, TUint32& aSerial)
+	{
+	if (aId >= (TUint32)KNeoDisplayMaxBuffers || !Bufs[aId].iChunk)
+		return KErrArgument;
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	TBool busy = Pending != 0;
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (busy)
+		return KErrNotReady;
+	const SBuf& b = Bufs[aId];
+	TInt w = Hw.iWidth, h = Hw.iHeight;
+	if (aD.iWidth <= 0 || aD.iHeight <= 0)
+		aD.iX = 0, aD.iY = 0, aD.iWidth = w, aD.iHeight = h;
+	TInt x0 = Max(aD.iX, 0), y0 = Max(aD.iY, 0);
+	TInt x1 = Min(aD.iX + aD.iWidth, w), y1 = Min(aD.iY + aD.iHeight, h);
+	if (x0 >= x1 || y0 >= y1)
+		x0 = y0 = x1 = y1 = 0;									// all outside: a flip with nothing to clean
+	aD.iX = x0, aD.iY = y0, aD.iWidth = x1 - x0, aD.iHeight = y1 - y0;
+	if (aD.iWidth == w)											// whole lines: one range
+		Cache::SyncMemoryBeforeDmaWrite(b.iKern + y0 * b.iStride, aD.iHeight * b.iStride);
+	else
+		for (TInt y = y0; y < y1; ++y)
+			Cache::SyncMemoryBeforeDmaWrite(b.iKern + y * b.iStride + x0 * 4, aD.iWidth * 4);
+	NeoDisplayHw_Present(b.iPhys, b.iKern, b.iStride, aD);
+	// the flip is armed before Pending is set: an interrupt in between can only report it one frame late
+	irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	Serial = Serial + 1 ? Serial + 1 : 1;
+	Pending = Serial, PendingBuf = aId;
+	aSerial = Serial;
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	return KErrNone;
+	}
+
+static TInt OpenLocked(const TAny* aOwner)
+	{
+	if (TheOwner)
+		return KErrInUse;
+	TInt r = NeoDisplayHw_Info(Hw);
+	if (r == KErrNone)
+		r = NeoDisplayHw_Vsync(ETrue);
+	if (r == KErrNone)
+		TheOwner = aOwner;
+	return r;
+	}
+
+// the owner is gone: the boot framebuffer back, then the buffers freed (only once the display stopped reading them)
+static void CloseLocked()
+	{
+	TInt r = NeoDisplayHw_Restore();
+	NeoDisplayHw_Vsync(EFalse);
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	Serial = Pending = Shown = 0, PendingBuf = ShownBuf = -1;		// the next owner's serials start at 1
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	for (TInt i = 0; i < KNeoDisplayMaxBuffers; ++i)
+		if (Bufs[i].iChunk)
+			{
+			if (r == KErrNone)
+				Kern::ChunkClose(Bufs[i].iChunk);
+			memclr(&Bufs[i], sizeof(SBuf));
+			}
+	if (r != KErrNone)
+		Kern::Printf("[display] the boot framebuffer didn't come back (%d): buffers kept", r);
+	TheOwner = NULL;
+	}
+
+static void Enter() { NKern::ThreadEnterCS(); Kern::MutexWait(*TheLock); }
+static void Leave() { Kern::MutexSignal(*TheLock); NKern::ThreadLeaveCS(); }
+
+// ---- the channel
+
+class DNeoDisplayChannel : public DLogicalChannelBase
+	{
+public:
+	virtual ~DNeoDisplayChannel();
+	virtual TInt DoCreate(TInt aUnit, const TDesC8* aInfo, const TVersion& aVer);
+	virtual TInt Request(TInt aReqNo, TAny* a1, TAny* a2);
+private:
+	TInt Control(TInt aFunction, TAny* a1);
+	TBool iOwner;
+	};
+
+TInt DNeoDisplayChannel::DoCreate(TInt, const TDesC8*, const TVersion& aVer)
+	{
+	if (!Kern::CurrentThreadHasCapability(ECapabilityMultimediaDD, __PLATSEC_DIAGNOSTIC_STRING("NeoDisplay")))
+		return KErrPermissionDenied;
+	if (!Kern::QueryVersionSupported(TVersion(KNeoDisplayVersion, 0, 0), aVer))
+		return KErrNotSupported;
+	Enter();
+	TInt r = TheOwner ? KErrInUse : KErrNone;
+	if (r == KErrNone && !VsyncW.iReq)							// kept for the boot: one channel at a time
+		r = Kern::CreateClientDataRequest(VsyncW.iReq);
+	if (r == KErrNone && !PresentedW.iReq)
+		r = Kern::CreateClientDataRequest(PresentedW.iReq);
+	if (r == KErrNone)
+		r = OpenLocked(this);
+	iOwner = r == KErrNone;
+	Leave();
+	return r;
+	}
+
+DNeoDisplayChannel::~DNeoDisplayChannel()						// also on process death
+	{
+	if (!iOwner)
+		return;
+	Cancel(VsyncW);
+	Cancel(PresentedW);
+	Kern::MutexWait(*TheLock);										// destructors run in a critical section
+	CloseLocked();
+	Kern::MutexSignal(*TheLock);
+	}
+
+TInt DNeoDisplayChannel::Request(TInt aReqNo, TAny* a1, TAny* a2)
+	{
+	if (aReqNo == KMaxTInt)										// DoCancel(mask)
+		{
+		if ((TUint)a1 & KNeoDisplayCancelVsync)
+			Cancel(VsyncW);
+		if ((TUint)a1 & KNeoDisplayCancelPresented)
+			Cancel(PresentedW);
+		return KErrNone;
+		}
+	if (aReqNo < 0)												// DoRequest: a1 = the status, a2 = the args {a1, a2}
+		{
+		TRequestStatus* st = (TRequestStatus*)a1;
+		TAny* args[2];
+		kumemget32(args, a2, sizeof(args));
+		TInt fn = ~aReqNo;
+		TInt r = fn == ENeoDisplayNotifyVsync ? Arm(VsyncW, st, args[0], EFalse)
+			: fn == ENeoDisplayNotifyPresented ? Arm(PresentedW, st, args[0], ETrue) : KErrNotSupported;
+		if (r != KErrNone)
+			Kern::RequestComplete(st, r);
+		return r;
+		}
+	return Control(aReqNo, a1);
+	}
+
+TInt DNeoDisplayChannel::Control(TInt aFunction, TAny* a1)
+	{
+	switch (aFunction)
+		{
+	case ENeoDisplayGetInfo:
+		{
+		TNeoDisplayInfo i = { Hw.iWidth, Hw.iHeight, Hw.iWidth * 4, KNeoDisplayFormatXrgb8888, Hw.iRefreshMilliHz, 1,
+			Hw.iCaps | KNeoDisplayCapImport, KNeoDisplayMaxBuffers };
+		kumemput32(a1, &i, sizeof(i));
+		return KErrNone;
+		}
+	case ENeoDisplayGetFrame:
+		{
+		TNeoDisplayFrame f;
+		TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+		Snapshot(f);
+		__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+		f.iTimeNs = Ns(f.iTimeNs);
+		kumemput32(a1, &f, sizeof(f));
+		return KErrNone;
+		}
+	case ENeoDisplayBufferAlloc:
+	case ENeoDisplayBufferImport:
+		{
+		TNeoDisplayBuffer b;
+		kumemget32(&b, a1, sizeof(b));
+		Enter();
+		TInt r = aFunction == ENeoDisplayBufferAlloc ? AllocLocked(&Kern::CurrentThread(), b) : ImportLocked(b);
+		Leave();
+		if (r == KErrNone)
+			kumemput32(a1, &b, sizeof(b));						// a bad pointer here panics the caller, which owns the handle
+		return r;
+		}
+	case ENeoDisplayBufferFree:
+		{
+		Enter();
+		TInt r = FreeLocked((TUint32)a1);
+		Leave();
+		return r;
+		}
+	case ENeoDisplayPresent:
+		{
+		TNeoDisplayPresent p;
+		kumemget32(&p, a1, sizeof(p));
+		Enter();
+		TInt r = PresentLocked(p.iBuffer, p.iDamage, p.iSerial);
+		Leave();
+		if (r == KErrNone)
+			kumemput32(a1, &p, sizeof(p));
+		return r;
+		}
+	default:
+		return KErrNotSupported;
+		}
+	}
+
+class DNeoDisplayDevice : public DLogicalDevice
+	{
+public:
+	DNeoDisplayDevice() { iVersion = TVersion(KNeoDisplayVersion, 0, 0); }
+	virtual TInt Install() { return SetName(&KNeoDisplayName); }
+	virtual void GetCaps(TDes8& aDes) const { Kern::InfoCopy(aDes, (const TUint8*)&iVersion, sizeof(iVersion)); }
+	virtual TInt Create(DLogicalChannelBase*& aChannel)
+		{
+		aChannel = new DNeoDisplayChannel;
+		return aChannel ? KErrNone : KErrNoMemory;
+		}
+	};
+
+void A64StartNeoDisplay()
+	{
+	FrameDfc.SetDfcQ(Kern::DfcQue1());						// 48: above the UI threads, so vsync isn't late
+	NKern::ThreadEnterCS();
+	_LIT(KLockName, "NeoDisplay");
+	TInt r = Kern::MutexCreate(TheLock, KLockName, KMutexOrdGeneral3);
+	DLogicalDevice* ld = r == KErrNone ? new DNeoDisplayDevice : NULL;
+	r = ld ? Kern::InstallLogicalDevice(ld) : r == KErrNone ? KErrNoMemory : r;
+	if (ld && r != KErrNone)
+		ld->Close(NULL);
+	NKern::ThreadLeaveCS();
+	TNeoDisplayHwInfo hw;
+	TInt h = NeoDisplayHw_Info(hw);
+	Kern::Printf("[display] NeoDisplay LDD -> %d (hardware %d: %dx%d, caps %x)", r, h, h ? 0 : hw.iWidth,
+		h ? 0 : hw.iHeight, h ? 0 : hw.iCaps);
+	}
+
+// ---- the monitor ("dpu" on bonito and on QEMU virt)
+
+static TBool Eq(const TPtrC8& aWord, const char* aLit)
+	{
+	TInt n = 0;
+	while (aLit[n])
+		++n;
+	return aWord.Length() == n && memcompare(aWord.Ptr(), n, (const TUint8*)aLit, n) == 0;
+	}
+
+static TUint32 Us(TUint64 aTicks) { return (TUint32)(aTicks * 1000000 / NKern::TimestampFrequency()); }
+
+static void Status()
+	{
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	TUint64 frames = Frames, ts = FrameTs;
+	TUint32 serial = Serial, pending = Pending, shown = Shown;
+	TInt pb = PendingBuf, sb = ShownBuf;
+	TBool v = VsyncW.iArmed, p = PresentedW.iArmed;
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	A64Mon_Say("display: channel %s; frames %d (last at %d ms); serial %d, pending %d (buf %d), shown %d (buf %d);"
+		" waiting vsync %d presented %d", !TheOwner ? "closed" : TheOwner == (const TAny*)&Test ? "the monitor's test" : "open",
+		(TInt)frames, (TInt)(Ns(ts) / 1000000), serial, pending, pb, shown, sb, v, p);
+	for (TInt i = 0; i < KNeoDisplayMaxBuffers; ++i)
+		if (Bufs[i].iChunk)
+			A64Mon_Say("display buf %d: phys %08x stride %d%s", i, Bufs[i].iPhys, Bufs[i].iStride,
+				Bufs[i].iImported ? " (imported)" : "");
+	}
+
+// 120 frame boundaries with timestamps (expect 16667 us each at 60 Hz)
+static void VsyncTest()
+	{
+	Enter();
+	TBool mine = !TheOwner;
+	TInt r = mine ? NeoDisplayHw_Info(Hw) : KErrNone;
+	if (r == KErrNone && mine)
+		r = NeoDisplayHw_Vsync(ETrue);
+	Leave();
+	if (r != KErrNone)
+		{
+		A64Mon_Say("dpu vsynctest: no vsync (%d)", r);
+		return;
+		}
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	memclr(&Test, sizeof(Test));
+	Test.iOn = ETrue;
+	TUint64 f0 = Frames;
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	TUint32 t0 = NKern::TickCount();
+	while (Test.iN < 120 && NKern::TickCount() - t0 < (TUint32)NKern::TimerTicks(3000))
+		NKern::Sleep(NKern::TimerTicks(20));
+	irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	STest t = Test;
+	Test.iOn = EFalse;
+	TUint64 frames = Frames - f0;
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (mine)
+		{
+		Enter();
+		NeoDisplayHw_Vsync(EFalse);
+		Leave();
+		}
+	A64Mon_Say("dpu vsynctest: %d intervals (%d frames) in %d ms; us min %d avg %d max %d; outside 16.2-17.2 ms %d",
+		t.iN, (TInt)frames, (NKern::TickCount() - t0) * NKern::TickPeriod() / 1000, t.iN ? Us(t.iMin) : 0,
+		t.iN ? Us(t.iSum / t.iN) : 0, Us(t.iMax), t.iOff);
+	}
+
+// the LDD's own path from the kernel: two buffers, a white bar moving down 16 lines a frame over a dark screen, each
+// frame drawn into the free buffer once the last Present is on screen, then Present(damage = the old and new bar)
+static void PresentTest(TInt aCount)
+	{
+	Enter();
+	TInt r = OpenLocked(&Test);
+	TNeoDisplayBuffer b[2];
+	for (TInt i = 0; r == KErrNone && i < 2; ++i)
+		{
+		memclr(&b[i], sizeof(b[i]));
+		r = AllocLocked(NULL, b[i]);
+		}
+	Leave();
+	if (r != KErrNone)
+		{
+		A64Mon_Say("dpu presenttest: open/alloc -> %d (a channel open: -14)", r);
+		if (r != KErrInUse)
+			{
+			Enter();
+			if (TheOwner == &Test)
+				CloseLocked();
+			Leave();
+			}
+		return;
+		}
+	const TInt KBar = 32, KStep = 16, w = Hw.iWidth, h = Hw.iHeight;
+	for (TInt i = 0; i < 2; ++i)
+		{
+		TUint32* p = (TUint32*)Bufs[b[i].iId].iKern;
+		for (TInt k = 0; k < b[i].iStride / 4 * h; ++k)
+			p[k] = 0xff202020;
+		}
+	TInt done = 0, late = 0, bar[2] = { -1, -1 };
+	TUint32 minUs = KMaxTUint32, maxUs = 0, sumUs = 0, serial = 0;
+	TUint64 f0 = Frames, ts0 = NKern::Timestamp();
+	for (; done < aCount && r == KErrNone; ++done)
+		{
+		TInt k = done & 1, y = done * KStep % (h - KBar);
+		TUint32* p = (TUint32*)Bufs[b[k].iId].iKern;
+		TInt stride = b[k].iStride / 4, lo = y, hi = y + KBar;
+		if (bar[k] >= 0)
+			{
+			for (TInt yy = bar[k]; yy < bar[k] + KBar; ++yy)
+				for (TInt x = 0; x < w; ++x)
+					p[yy * stride + x] = 0xff202020;
+			lo = Min(lo, bar[k]), hi = Max(hi, bar[k] + KBar);
+			}
+		for (TInt yy = y; yy < y + KBar; ++yy)
+			for (TInt x = 0; x < w; ++x)
+				p[yy * stride + x] = 0xffffffff;
+		bar[k] = y;
+		TNeoDisplayRect d = { 0, lo, w, hi - lo };
+		TUint64 t = NKern::Timestamp();
+		Enter();
+		r = PresentLocked(b[k].iId, d, serial);
+		Leave();
+		TUint32 t0 = NKern::TickCount();					// on screen within 100 ms, or fail
+		while (r == KErrNone && (TInt)(Shown - serial) < 0)
+			if (NKern::TickCount() - t0 > (TUint32)NKern::TimerTicks(100))
+				r = KErrTimedOut;
+			else
+				NKern::Sleep(1);
+		if (r != KErrNone)
+			break;
+		TUint32 us = Us(FrameTs - t);
+		minUs = Min(minUs, us), maxUs = Max(maxUs, us), sumUs += us;
+		late += us > 17200;
+		}
+	TUint32 ms = Us(NKern::Timestamp() - ts0) / 1000;
+	TInt frames = (TInt)(Frames - f0);
+	Enter();
+	CloseLocked();
+	Leave();
+	A64Mon_Say("dpu presenttest: %d/%d presented (%d) in %d ms, %d frames; present -> on screen us min %d avg %d max %d;"
+		" over 17.2 ms %d; boot framebuffer back", done, aCount, r, ms, frames, done ? minUs : 0, done ? sumUs / done : 0,
+		maxUs, late);
+	}
+
+void NeoDisplay_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
+	{
+	if (aArgc < 2)
+		Status();
+	else if (Eq(aArg[1], "vsynctest"))
+		VsyncTest();
+	else if (Eq(aArg[1], "presenttest"))
+		PresentTest(aArgc >= 3 && aNum[2] > 0 && aNum[2] <= 3600 ? (TInt)aNum[2] : 120);
+	else
+		A64Mon_Say("dpu [vsynctest | presenttest [n]]");
+	}

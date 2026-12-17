@@ -73,11 +73,13 @@ $AS -march=armv8.2-a+sha2 "$BSP/common/specific/a64_sha256.S" -o "$I/a64_sha256.
 $EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/a64_blk.cpp" -o "$I/a64_blk.o"
 $EKXX $DEFS $INCS $MED $PRE -c "$BSP/common/specific/a64_media.cpp" -o "$I/a64_media.o"
 $EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/a64_display.cpp" -o "$I/a64_display.o"
+$EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/d_display.cpp" -o "$I/d_display.o"	# the NeoDisplay LDD (DP2)
 $EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/a64_devices.cpp" -o "$I/a64_devices.o"	# HAL 0x4e19
 # Symbian's pipe LDD (RPipe, P.I.P.S. pipe(): browser WB2d), entry points renamed; a64_pipe.cpp installs it
 $EKXX $DEFS $INCS $PRE -I "$EKA/include/drivers" -DInitExtension=InitExtension_pipe -DKernelModuleEntry=KernelModuleEntry_pipe \
 	-DCreateLogicalDevice=CreateLogicalDevice_pipe -c "$EKA/drivers/pipe/dpipe.cpp" -o "$I/dpipe.o"
 $EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/a64_pipe.cpp" -o "$I/a64_pipe.o"
+$EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/d_gpu.cpp" -o "$I/d_gpu.o"	# the NeoGpu LDD (GX1); the board's GPU: neo_gpu_hw.h
 $EKXX $DEFS $INCS $PRE -Dprivate=public -Dprotected=public \
 	-c "$BSP/common/specific/a64_dbgmon.cpp" -o "$I/a64_dbgmon.o"	# the debug monitor; its thread dump reads scheduler internals
 # the board's own kernel extensions and drivers (its variant.conf: variant_drivers)

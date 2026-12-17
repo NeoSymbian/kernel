@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// qcom_dpu.cpp -- the SDM670 display processor (DPU 4.1), stage DP1 of docs hardware/display.md: can the DPU scan out
-// a buffer we allocate, and flip between buffers? ABL leaves VIG0 -> LM_0 -> CTL_0 -> PP_0 -> INTF_1 running in command
-// mode with pingpong autorefresh, reading its splash at physical 0x9c000000 (the display SMMU bank passes physical
-// addresses through). Nothing here runs at boot: monitor commands only, polled (interrupts are DP2).
-//   dpu                     status: CTLs, VIG0, PP_0 counters and autorefresh, interrupt status, VBIF errors, buffers
+// qcom_dpu.cpp -- the SDM670 display processor (DPU 4.1), docs hardware/display.md. ABL leaves VIG0 -> LM_0 -> CTL_0 ->
+// PP_0 -> INTF_1 running in command mode with pingpong autorefresh, reading its splash at physical 0x9c000000 (the
+// display SMMU bank passes physical addresses through).
+// DP2: the NeoDisplay LDD's hardware (neo_display_hw.h). Autorefresh stays on; a flip is VIG0 SRC0_ADDR + CTL_0 FLUSH
+// (VIG0 bit), which the next autorefresh frame latches (DP1: 120/120, one frame each, never mid-frame). The MDSS
+// interrupt (SPI 83) gives the frame boundary (pp_done by default: "dpu irq src") and counts underruns; at each boundary
+// a clear FLUSH bit means the last flip is on screen. Closing the channel puts the splash back.
+// DP1's monitor commands (polled; refused while the interrupt is on, since its handler clears the status bits):
+//   dpu                     status: CTLs, VIG0, PP_0 counters and autorefresh, interrupt status, VBIF errors, buffers,
+//                           the interrupt counts, the LDD channel
+//   dpu irq [src <bit>]     one second with every PP_0 frame interrupt on: counts, rates, intervals, phase after
+//                           pp_done (bits 8 pp_done, 12 rd_ptr, 16 wr_ptr, 20 autorefresh done, 26 INTF_1 underrun);
+//                           src: which of 8/12/16/20 is the LDD's frame boundary
+//   dpu vsynctest           120 frame boundaries with timestamps (d_display.cpp)
+//   dpu presenttest [n]     the LDD's present path from the kernel: n (120) frames of a moving bar (d_display.cpp)
 //   dpu buf <n>             buffer n (0..2): a copy of the splash with n colour bands across the middle third (0 = an
 //                           identical copy), cleaned to memory; prints its physical address
 //   dpu flip <phys> [kick] [mask <hex>]   VIG0 -> phys (the splash or a buffer): without kick, SRC0_ADDR + CTL_FLUSH
@@ -21,6 +31,8 @@
 #include <platform.h>
 #include "board.h"
 #include "a64_dbgmon.h"
+#include "a64_platform.h"
+#include "neo_display_hw.h"
 
 const TUint32 KMdssIntr = 0x0ae00010;							// MDSS HW_INTR_STATUS: bit 0 DPU
 const TUint32 KTop = 0x0ae01000, KCtl = 0x0ae02000, KVig0 = 0x0ae05000, KLm0 = 0x0ae45000, KIntf1 = 0x0ae6b800;
@@ -29,10 +41,13 @@ enum { EHwRev = 0, EIntr2En = 0x08, EIntr2Status = 0x0c, EIntr2Clear = 0x2c, EIn
 	EIntrClear = 0x18 };										// MDP top
 enum { ELayerLm0 = 0, ELayerLm1 = 4, ETop = 0x14, EFlush = 0x18, EStart = 0x1c, EPrepare = 0xd0, ELayerExtLm0 = 0x40 };
 enum { ESrcSize = 0, ESrc0 = 0x14, EStride0 = 0x24, EFormat = 0x30, EOpMode = 0x38 };	// SSPP
-enum { ETeEn = 0, ESyncVsync = 4, EIntCount = 0x14, ELineCount = 0x2c, EAutoRefresh = 0x30 };	// pingpong
+enum { ETeEn = 0, ESyncVsync = 4, EIntCount = 0x14, ERdPtrIrq = 0x20, EWrPtrIrq = 0x24, ELineCount = 0x2c,
+	EAutoRefresh = 0x30 };										// pingpong
 enum { ELmMisrCtrl = 0x310, ELmMisrSig = 0x314, EIntfMisrCtrl = 0x180, EIntfMisrSig = 0x184 };
 enum { EVbifVersion = 0, EXinPndErr = 0x190, EXinSrcErr = 0x194, EXinHalt1 = 0x204 };
 const TUint32 KPpDone = 1u << 8, KRdPtr = 1u << 12, KUnderrun = 1u << 26;	// INTR: PP_0 done/rd_ptr, INTF_1 underrun
+const TUint32 KWrPtr = 1u << 16, KArDone = 1u << 20;			// INTR: PP_0 wr_ptr, autorefresh done
+const TUint32 KIntId = 115;									// MDSS: SPI 83 (DTB <0 0x53 4>), level high
 const TUint32 KCtl0Start = 1u << 9;							// INTR2
 const TUint32 KFlushVig0 = 1;
 const TUint32 KExtTe = 1u << 20;								// PP_SYNC_CONFIG_VSYNC: external TE
@@ -345,11 +360,164 @@ static void FlipTest(TBool aKick)
 		RestoreSplash();
 	}
 
+// ---- DP2: the frame interrupt and the NeoDisplay LDD's hardware
+
+const TInt KSources = 4;										// PP_0's frame interrupts, in INTR bit order
+static const TUint32 KSource[KSources] = { KPpDone, KRdPtr, KWrPtr, KArDone };
+static const char* const KSourceName[KSources] = { "pp_done", "rd_ptr", "wr_ptr", "ar_done" };
+struct SIrqStats { TUint32 iCount[KSources], iMin[KSources], iMax[KSources], iPhase[KSources]; TUint64 iLast[KSources]; };
+static SIrqStats Stats;										// for "dpu irq" (Probing)
+static TBool Bound, Probing, Driven;							// Driven: VIG0 shows an LDD buffer, not the splash
+static TInt IrqUsers;										// NeoDisplayHw_Vsync on: the channel, vsynctest, dpu irq
+static TUint32 VsyncBit = KPpDone;							// the LDD's frame boundary
+static TUint32 Irqs, Frames, Underruns, Foreign;			// Foreign: SPI 83 with no enabled DPU bit set (in a row)
+static TBool Masked;
+
+static void SetEnables()										// thread context; IrqUsers > 0: the line is bound
+	{
+	TUint32 en = IrqUsers ? VsyncBit | KUnderrun | (Probing ? KPpDone | KRdPtr | KWrPtr | KArDone : 0) : 0;
+	R(KTop + EIntrClear) = en & ~R(KTop + EIntrEn);				// stale status from before (ABL leaves bits pending)
+	R(KTop + EIntrEn) = en;
+	}
+
+static void Isr(TAny*)
+	{
+	TUint32 st = R(KTop + EIntrStatus) & R(KTop + EIntrEn);
+	if (!st)
+		{
+		if (++Foreign >= 1000 && !Masked)						// something else in MDSS (DSI) holds the line: stop
+			{
+			A64_MaskSpi(KIntId, ETrue);
+			Masked = ETrue;
+			}
+		return;
+		}
+	Foreign = 0;
+	R(KTop + EIntrClear) = st;
+	TUint64 ts = NKern::Timestamp();
+	++Irqs;
+	Underruns += !!(st & KUnderrun);
+	if (Probing)
+		for (TInt k = 0; k < KSources; ++k)
+			if (st & KSource[k])
+				{
+				TUint32 d = Stats.iCount[k] ? (TUint32)(ts - Stats.iLast[k]) : 0;
+				if (Stats.iCount[k]++)
+					{
+					Stats.iMin[k] = Stats.iCount[k] > 2 ? Min(Stats.iMin[k], d) : d;
+					Stats.iMax[k] = Max(Stats.iMax[k], d);
+					}
+				if (k && Stats.iCount[0])						// how long after the last pp_done
+					Stats.iPhase[k] += (TUint32)(ts - Stats.iLast[0]);
+				Stats.iLast[k] = ts;
+				}
+	if (st & VsyncBit)
+		{
+		++Frames;
+		NeoDisplay_Frame(ts, !(Ctl(0, EFlush) & KFlushVig0));
+		}
+	}
+
+TInt NeoDisplayHw_Info(TNeoDisplayHwInfo& aInfo)
+	{
+	if (Pipeline() != KErrNone || R(KVig0 + ESrcSize) != ((TUint32)KH << 16 | KW))
+		return KErrNotReady;									// not ABL's pipeline: nothing to drive
+	aInfo.iWidth = KW, aInfo.iHeight = KH, aInfo.iRefreshMilliHz = 60000;
+	aInfo.iCaps = KNeoDisplayCapVsyncIrq | KNeoDisplayCapScanout;
+	return KErrNone;
+	}
+
+TInt NeoDisplayHw_Vsync(TBool aOn)							// thread context; counted
+	{
+	if (aOn && !Bound)
+		{
+		TInt r = A64_BindSpi(KIntId, Isr, NULL);
+		if (r != KErrNone)
+			return r;
+		Bound = ETrue;
+		}
+	IrqUsers = Max(IrqUsers + (aOn ? 1 : -1), 0);
+	if (aOn && Masked)
+		{
+		Masked = EFalse, Foreign = 0;
+		A64_MaskSpi(KIntId, EFalse);
+		}
+	SetEnables();
+	return KErrNone;
+	}
+
+void NeoDisplayHw_Present(TPhysAddr aPhys, TLinAddr, TUint32 aStride, const TNeoDisplayRect&)
+	{
+	TUint32 st = R(KVig0 + EStride0);
+	if ((st & 0xffff) != aStride)
+		R(KVig0 + EStride0) = (st & 0xffff0000) | aStride;
+	R(KVig0 + ESrc0) = aPhys;
+	Ctl(0, EFlush) = KFlushVig0;
+	Driven = ETrue;
+	}
+
+TInt NeoDisplayHw_Restore()									// the splash back; KErrNone once it latched
+	{
+	if (!Driven)
+		return KErrNone;
+	NeoDisplayHw_Present(KSplash, 0, KStride, TNeoDisplayRect());
+	TUint32 t0 = NKern::TickCount();
+	while (Ctl(0, EFlush) & KFlushVig0)
+		{
+		if (NKern::TickCount() - t0 > (TUint32)NKern::TimerTicks(100))
+			return KErrTimedOut;
+		NKern::Sleep(1);
+		}
+	Driven = EFalse;
+	return KErrNone;
+	}
+
+static void IrqProbe(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
+	{
+	if (aArgc >= 4 && Eq(aArg[2], "src"))
+		{
+		TInt bit = (TInt)aNum[3];
+		if (bit != 8 && bit != 12 && bit != 16 && bit != 20)
+			{
+			A64Mon_Say("dpu irq src: 8 (pp_done), 12 (rd_ptr), 16 (wr_ptr) or 20 (autorefresh done)");
+			return;
+			}
+		VsyncBit = 1u << bit;
+		SetEnables();
+		A64Mon_Say("dpu irq: the frame boundary is now INTR bit %d", bit);
+		return;
+		}
+	memclr(&Stats, sizeof(Stats));
+	TUint32 irqs0 = Irqs, und0 = Underruns;
+	Probing = ETrue;
+	TInt r = NeoDisplayHw_Vsync(ETrue);
+	TUint32 t0 = NKern::FastCounter();
+	NKern::Sleep(NKern::TimerTicks(1000));
+	TUint32 us = Elapsed(t0);
+	Probing = EFalse;
+	if (r == KErrNone)
+		NeoDisplayHw_Vsync(EFalse);
+	SIrqStats s = Stats;
+	A64Mon_Say("dpu irq: %d (bind), %d interrupts in %d ms, underruns %d, foreign %d%s; rd_ptr line %d wr_ptr line %d;"
+		" frame boundary = bit %d", r, Irqs - irqs0, us / 1000, Underruns - und0, Foreign, Masked ? " (MASKED)" : "",
+		(TInt)R(KPp0 + ERdPtrIrq), (TInt)R(KPp0 + EWrPtrIrq), __builtin_ctz(VsyncBit));
+	TUint32 f = NKern::TimestampFrequency();
+	for (TInt k = 0; k < KSources; ++k)
+		A64Mon_Say("  %s (bit %d): %d (%d.%d/s); interval us min %d max %d; avg %d us after pp_done", KSourceName[k],
+			__builtin_ctz(KSource[k]), s.iCount[k], (TInt)((TUint64)s.iCount[k] * 10000000 / us / 10),
+			(TInt)((TUint64)s.iCount[k] * 10000000 / us % 10), (TInt)((TUint64)s.iMin[k] * 1000000 / f),
+			(TInt)((TUint64)s.iMax[k] * 1000000 / f), k && s.iCount[k] ? (TInt)((TUint64)s.iPhase[k] / s.iCount[k] * 1000000 / f) : 0);
+	}
+
 void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	{
 	if (aArgc < 2)
 		{
 		Status();
+		A64Mon_Say("dpu irq: users %d, enabled %08x, bound %d%s; %d interrupts, %d frames (bit %d), %d underruns;"
+			" VIG0 %s", IrqUsers, (TUint32)R(KTop + EIntrEn), Bound, Masked ? " MASKED (foreign)" : "", Irqs, Frames,
+			__builtin_ctz(VsyncBit), Underruns, Driven ? "driven by NeoDisplay" : "the splash or DP1's");
+		NeoDisplay_Monitor(aArgc, aArg, aNum);
 		return;
 		}
 	if (Pipeline() != KErrNone)
@@ -358,7 +526,14 @@ void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 			(TUint32)Ctl(0, ELayerLm0));
 		return;
 		}
-	if (Eq(aArg[1], "buf") && aArgc >= 3)
+	if (Eq(aArg[1], "irq"))
+		IrqProbe(aArgc, aArg, aNum);
+	else if (Eq(aArg[1], "vsynctest") || Eq(aArg[1], "presenttest"))
+		NeoDisplay_Monitor(aArgc, aArg, aNum);
+	else if ((IrqUsers || Driven) && !Eq(aArg[1], "buf"))
+		A64Mon_Say("dpu: flip, fliptest and misr poll the interrupt status: refused while the interrupt is on or"
+			" NeoDisplay drives VIG0 (dpu: the state)");
+	else if (Eq(aArg[1], "buf") && aArgc >= 3)
 		Buf((TInt)aNum[2]);
 	else if (Eq(aArg[1], "flip") && aArgc >= 3)
 		{
@@ -376,5 +551,6 @@ void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	else if (Eq(aArg[1], "fliptest"))
 		FlipTest(aArgc >= 3 && Eq(aArg[2], "kick"));
 	else
-		A64Mon_Say("dpu [buf <n> | flip <phys> [kick] [mask <hex>] | misr | fliptest [kick]]");
+		A64Mon_Say("dpu [irq [src <bit>] | vsynctest | presenttest [n] | buf <n> | flip <phys> [kick] [mask <hex>] | misr"
+			" | fliptest [kick]]");
 	}

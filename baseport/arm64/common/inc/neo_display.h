@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+// neo_display.h -- the NeoDisplay LDD's user interface, v1 (docs hardware/display.md DP2).
+//
+// "NeoDisplay": one channel at a time, for the process that owns the screen (SYSSTART); a second open fails with
+// KErrInUse. Opening needs ECapabilityMultimediaDD (Symbian's capability for display, sound and camera drivers).
+// While a channel is open its presented buffer is what the screen shows; when it closes (or its process dies) the
+// screen goes back to the boot framebuffer (the display HAL's, which the kernel console and the 2010 direct-draw
+// clients use) and the channel's buffers are freed once the display no longer reads them.
+//
+// Buffers are shared chunks, physically contiguous, mapped cached in the caller (as neo_gpu.h's buffers): a buffer is
+// a chunk handle opened in the caller's process plus a kernel-side physical address. Present(buffer, damage) cleans
+// the damage from the CPU's caches and arms a flip that the display takes at its next frame boundary. One Present is
+// in flight at a time: a second one before the first is on screen fails with KErrNotReady (wait with
+// NotifyPresented). Every buffer except the one on screen and the one in flight is free for the CPU.
+//
+// Kernel (ILP32 AArch64) and user (AArch32) both have 32-bit pointers; every struct has fixed-width fields and 8-byte
+// alignment, so one layout serves both. Mirrored in e32-rs crates/e32-sys: change both together and bump
+// KNeoDisplayVersion.
+#ifndef NEO_DISPLAY_H
+#define NEO_DISPLAY_H
+
+#include <e32def.h>
+
+const TInt KNeoDisplayVersion = 1;							// TVersion(1, 0, 0) at DoCreate
+_LIT(KNeoDisplayName, "NeoDisplay");
+
+// DoControl(function, a1, a2): a1 points at the op's struct (in/out) unless noted; a2 unused.
+enum TNeoDisplayControl
+	{
+	ENeoDisplayGetInfo = 1,									// TNeoDisplayInfo (out)
+	ENeoDisplayBufferAlloc,									// TNeoDisplayBuffer: in iFormat (0 = the display's), out the rest
+	ENeoDisplayBufferImport,								// TNeoDisplayBuffer: in iChunk, iOffset, iStride, iFormat; out iId,
+															// iSize. The chunk (any process's shared chunk, e.g. a GPU buffer
+															// from ENeoGpuGemExport) must be physically contiguous over
+															// iOffset .. iOffset + iStride * height: else KErrNotSupported
+	ENeoDisplayBufferFree,									// a1 = buffer id (by value); KErrInUse while shown or pending
+	ENeoDisplayPresent,										// TNeoDisplayPresent: in iBuffer, iDamage; out iSerial. KErrNotReady:
+															// the last Present isn't on screen yet
+	ENeoDisplayGetFrame,									// TNeoDisplayFrame (out): the last frame boundary, the serial shown
+	};
+
+// DoRequest(function, status, a1): asynchronous ops, one of each outstanding (a second: KErrInUse). Both complete
+// with KErrNone and fill *a1 (TNeoDisplayFrame, out) at a frame boundary; KErrCancel on DoCancel or channel close.
+enum TNeoDisplayRequest
+	{
+	ENeoDisplayNotifyVsync = 1,								// the next frame boundary
+	ENeoDisplayNotifyPresented = 2,							// a1->iSerial (in): the first frame boundary at which that Present
+															// (or a later one) is on screen; at once if it already is
+	};
+const TUint KNeoDisplayCancelVsync = 1, KNeoDisplayCancelPresented = 2;	// DoCancel mask bits
+
+const TInt KNeoDisplayMaxBuffers = 3;						// allocated + imported, per channel
+const TUint32 KNeoDisplayFormatXrgb8888 = 0x34325258;		// DRM fourcc 'XR24': 32 bpp, B G R x in memory; v1's only format
+
+// TNeoDisplayInfo iCaps
+const TUint32 KNeoDisplayCapVsyncIrq = 0x1;					// frame boundaries come from the display (else a timer: QEMU virt)
+const TUint32 KNeoDisplayCapScanout = 0x2;					// Present scans the buffer out (else the driver copies its damage)
+const TUint32 KNeoDisplayCapImport = 0x4;					// ENeoDisplayBufferImport works
+
+struct TNeoDisplayInfo
+	{
+	TUint32 iWidth, iHeight;								// pixels
+	TUint32 iStride;										// bytes per line of an allocated buffer
+	TUint32 iFormat;										// KNeoDisplayFormatXrgb8888
+	TUint32 iRefreshMilliHz;								// 60000
+	TUint32 iPlanes;										// 1 in v1
+	TUint32 iCaps;
+	TUint32 iMaxBuffers;									// KNeoDisplayMaxBuffers
+	};
+
+struct TNeoDisplayBuffer
+	{
+	TUint32 iId;											// 0 .. iMaxBuffers - 1
+	TInt32 iChunk;											// a chunk handle in the caller's process (alloc: out, import: in)
+	TUint32 iOffset;										// the first pixel's offset in the chunk (alloc: 0)
+	TUint32 iStride;										// bytes per line, >= width * 4, a multiple of 4
+	TUint32 iSize;											// bytes the display reads: iStride * height
+	TUint32 iFormat;
+	TUint32 iFlags;											// 0 in v1
+	TUint32 iPad;
+	};
+
+struct TNeoDisplayRect { TInt32 iX, iY, iWidth, iHeight; };	// iWidth or iHeight 0: the whole buffer
+
+// iDamage: every pixel the CPU wrote into this buffer since it was last presented (it is cleaned from the caches;
+// QEMU virt copies it). It must also cover what differs from the frame on screen.
+struct TNeoDisplayPresent
+	{
+	TUint32 iBuffer;
+	TUint32 iSerial;										// out: 1, 2, 3, ... per channel
+	TNeoDisplayRect iDamage;
+	};
+
+struct TNeoDisplayFrame
+	{
+	TUint64 iFrame;											// a running count of frame boundaries (it rises only while vsync runs)
+	TUint64 iTimeNs;										// when: the generic timer (User::FastCounter's clock) in ns
+	TUint32 iSerial;										// in: NotifyPresented's serial; out: the serial on screen (0: none)
+	TUint32 iPad;
+	};
+
+#endif

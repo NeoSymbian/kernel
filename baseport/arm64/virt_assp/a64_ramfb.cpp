@@ -4,8 +4,11 @@
 // -device ramfb), so QMP screendump and VNC see the screen. ramfb scans out guest RAM: the guest writes one config
 // file, "etc/ramfb" (address, DRM fourcc, size, stride; big-endian), through fw_cfg's DMA interface (QEMU
 // docs/specs/fw_cfg.rst and hw/display/ramfb.c). The framebuffer's BGRX bytes are XRGB8888 (fourcc "XR24").
+// The NeoDisplay LDD's hardware here (neo_display_hw.h, display DP2): a Present copies its damage into that framebuffer
+// with the CPU, and a 60 Hz timer is the frame boundary, so the user side has the phone's code path.
 #include <kernel/kern_priv.h>
 #include "board.h"
+#include "neo_display_hw.h"
 
 const TUint32 KFwCfgPhys = 0x09020000;					// virt's fw_cfg (hw/arm/virt.c VIRT_FW_CFG)
 enum { EFwData = 0x00, EFwSelector = 0x08, EFwDma = 0x10 };
@@ -107,4 +110,63 @@ void A64Display_Scanout(TPhysAddr aFb, TInt aWidth, TInt aHeight, TInt aStride)
 		Kern::Printf("[ramfb] %s", err);
 	else
 		Kern::Printf("[ramfb] %dx%d XR24 at %08x: QMP screendump and VNC show it", aWidth, aHeight, aFb);
+	}
+
+// ---- the NeoDisplay LDD's hardware (display DP2)
+
+TLinAddr A64_FbLinear();										// a64_display.cpp: the framebuffer ramfb shows
+static void FrameTimerFn(TAny*);
+static NTimer FrameTimer(FrameTimerFn, NULL);
+static TInt VsyncUsers;
+static TUint64 FrameNext;									// the next boundary, in timestamp ticks
+
+static TInt TicksUntil(TUint64 aWhen)						// nanokernel ticks from now until aWhen (at least 1)
+	{
+	TUint64 now = NKern::Timestamp();
+	TUint64 us = aWhen > now ? (aWhen - now) * 1000000 / NKern::TimestampFrequency() : 0;
+	TInt t = (TInt)(us / NKern::TickPeriod());
+	return t > 0 ? t : 1;
+	}
+
+static void FrameTimerFn(TAny*)
+	{
+	NeoDisplay_Frame(NKern::Timestamp(), ETrue);				// a Present's copy was done when it was made
+	FrameNext += NKern::TimestampFrequency() / 60;
+	if (VsyncUsers)
+		FrameTimer.Again(TicksUntil(FrameNext));					// 60 Hz on average, on the tick grid
+	}
+
+TInt NeoDisplayHw_Info(TNeoDisplayHwInfo& aInfo)
+	{
+	if (!A64_FbLinear())
+		return KErrNotReady;
+	aInfo.iWidth = A64_FbWidth, aInfo.iHeight = A64_FbHeight, aInfo.iRefreshMilliHz = 60000, aInfo.iCaps = 0;
+	return KErrNone;
+	}
+
+TInt NeoDisplayHw_Vsync(TBool aOn)							// thread context (the LDD's lock or the monitor), counted
+	{
+	if (aOn && VsyncUsers++ == 0)
+		{
+		FrameNext = NKern::Timestamp() + NKern::TimestampFrequency() / 60;
+		FrameTimer.OneShot(TicksUntil(FrameNext));
+		}
+	else if (!aOn && VsyncUsers > 0 && --VsyncUsers == 0)
+		FrameTimer.Cancel();
+	return KErrNone;
+	}
+
+// shortcut: the damage is copied at once, in the caller's thread (no tearing to avoid on QEMU); DP3's planes compose here
+void NeoDisplayHw_Present(TPhysAddr, TLinAddr aKern, TUint32 aStride, const TNeoDisplayRect& aD)
+	{
+	TUint8* fb = (TUint8*)A64_FbLinear();
+	for (TInt y = aD.iY; y < aD.iY + aD.iHeight; ++y)
+		memcpy(fb + y * A64_FbStride + aD.iX * 4, (const TUint8*)aKern + y * aStride + aD.iX * 4, aD.iWidth * 4);
+	}
+
+TInt NeoDisplayHw_Restore() { return KErrNone; }				// the framebuffer is the boot one: it keeps the last frame
+
+void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)	// "dpu" on QEMU: the LDD's state and tests
+	{
+	NeoDisplay_Monitor(aArgc, aArg, aNum);
 	}

@@ -569,7 +569,7 @@ static TInt LmOp = -1;										// >= 0: LM_OP_MODE's low bits for the planes (s
 // which changes RGB pixels on VIG0 (Pixel, colors: VIG0's black MISR != 0, red = black); Linux writes 0 for RGB
 const TUint32 KVigCsc = KVig0 + 0x1a00;
 static TInt VigCsc = 0;										// < 0: ABL's ("dpu planetest colors" compares)
-const TUint32 KFlushPlanes = 1u << 0 | 1u << 24 | 1u << 12 | 1u << 11 | 1u << 6 | 1u << 17;	// every pipe + LM_0, CTL
+const TUint32 KFlushPlanes = 1u << 0 | 1u << 1 | 1u << 24 | 1u << 12 | 1u << 11 | 1u << 6 | 1u << 17;	// every pipe + LM_0, CTL
 const TUint32 KBorderOut = 1u << 24;							// CTL_LAYER: the border colour (black) under stage 1
 static const TUint16 KBlend[KPipes] = { 0x20, 0x38, 0x50, 0x68 };	// LM_0 stages 1..4: BLEND_OP, +4 CONST_ALPHA
 enum { EFgPixel = 2, EFgMod = 1 << 3, EFgInvMod = 1 << 4, EBgConst = 1 << 8, EBgFgPixel = 2 << 8, EBgInv = 1 << 10,
@@ -747,12 +747,14 @@ static TBool Valid(const TNeoDisplayHwPlane& aP, TInt aIndex)
 	TBool nv12 = aP.iFormat == KNeoDisplayFormatNv12;
 	TInt dw = aP.iDstWidth ? aP.iDstWidth : s.iWidth, dh = aP.iDstHeight ? aP.iDstHeight : s.iHeight;
 	if ((aP.iFormat != KNeoDisplayFormatXrgb8888 && aP.iFormat != KNeoDisplayFormatArgb8888 && !nv12) ||
-		aP.iAlpha > 255 || (aP.iStride & 3) || aP.iStride > 0xffff || s.iWidth <= 0 || s.iHeight <= 0 || s.iX < 0 ||
-		s.iY < 0 || s.iX + s.iWidth > (TInt)aP.iStride / (nv12 ? 1 : 4) || s.iY + s.iHeight > 0xffff || aP.iX < 0 ||
-		aP.iY < 0 || dw <= 0 || dh <= 0 || aP.iX + dw > KW || aP.iY + dh > KH)
+		aP.iAlpha > 255 || (aP.iStride & 3) || aP.iStride > 0xffff ||
+		!NeoDisplay_Fits(s.iX, s.iWidth, aP.iStride / (nv12 ? 1 : 4)) || !NeoDisplay_Fits(s.iY, s.iHeight, 0xffff) ||
+		!NeoDisplay_Fits(aP.iX, dw, KW) || !NeoDisplay_Fits(aP.iY, dh, KH))
 		return EFalse;
-	// DP5: VIG1 scales 1/4 .. 20 (Linux's catalog: max_downscale 4, max_upscale 20) and takes 2560-pixel lines
-	if (IsVideo(aP) && (!aIndex || s.iWidth > 2560 || s.iWidth > 4 * dw || s.iHeight > 4 * dh || dw > 20 * s.iWidth ||
+	// DP5: VIG1 scales 1/4 .. 20 (Linux's catalog: max_downscale 4, max_upscale 20) and takes 2560-pixel lines; opaque
+	// only (VideoPipe fetches XRGB, Blend would read ARGB's per-pixel alpha). Sizes are bounded above: no overflow
+	if (IsVideo(aP) && (!aIndex || aP.iFormat == KNeoDisplayFormatArgb8888 || s.iWidth > 2560 || s.iWidth > 4 * dw ||
+			s.iHeight > 4 * dh || dw > 20 * s.iWidth ||
 			dh > 20 * s.iHeight || (nv12 && ((s.iX | s.iY | s.iWidth | s.iHeight) & 1))))
 		return EFalse;
 	return aIndex || (s.iWidth == KW && s.iHeight == KH && aP.iX == 0 && aP.iY == 0);	// VIG0: the whole screen
@@ -794,6 +796,11 @@ static TUint32 FlushMask(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	for (TInt i = 1; i < aCount; ++i)
 		mask |= KPipeFlush[pipe[i]];
 	return mask;
+	}
+
+TInt NeoDisplayHw_Check(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
+	{
+	return aCount < 1 || aCount > KPipes ? KErrArgument : ValidStack(aPlanes, aCount);
 	}
 
 // DP4: the LDD's stack, armed for the next autorefresh frame like a Present (no wait: NeoDisplay_Frame reports the

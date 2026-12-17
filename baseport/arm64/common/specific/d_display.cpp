@@ -186,6 +186,7 @@ static TInt FreeSlot()
 
 // a contiguous cached shared chunk; aThread: open a handle in its process (NULL: kernel only, the monitor's test)
 // DP5: a buffer's format, lines and the bytes the display reads; KErrNotSupported / KErrArgument for ones it can't
+const TUint64 KMaxBufferBytes = 64 << 20;						// 2.5 screens of 4K XRGB; a 1080p NV12 set is 9 MB
 static TInt Shape(TNeoDisplayBuffer& aB, TUint32& aBytes)
 	{
 	TUint32 f = aB.iFormat ? aB.iFormat : KNeoDisplayFormatXrgb8888;
@@ -198,11 +199,14 @@ static TInt Shape(TNeoDisplayBuffer& aB, TUint32& aBytes)
 		aB.iHeight = Hw.iHeight;
 		}
 	TUint32 align = f == KNeoDisplayFormatNv12 ? 64 : 4;
-	if (aB.iStride < 4 || (aB.iStride & (align - 1)) || aB.iStride > 0x10000 || aB.iHeight > 0x4000 ||
+	if (aB.iStride < 4 || (aB.iStride & (align - 1)) || aB.iStride > 0xffff || aB.iHeight > 0x4000 ||
 		(f == KNeoDisplayFormatNv12 && (aB.iHeight & 1)))
 		return KErrArgument;
+	TUint64 bytes = (TUint64)aB.iStride * aB.iHeight * (f == KNeoDisplayFormatNv12 ? 3 : 2) / 2;
+	if (bytes > KMaxBufferBytes)
+		return KErrArgument;
 	aB.iFormat = f;
-	aBytes = aB.iStride * aB.iHeight * (f == KNeoDisplayFormatNv12 ? 3 : 2) / 2;
+	aBytes = (TUint32)bytes;
 	return KErrNone;
 	}
 
@@ -337,7 +341,7 @@ static TInt PresentLocked(TUint32 aId, TNeoDisplayRect aD, TUint32& aSerial)
 	if (aD.iWidth <= 0 || aD.iHeight <= 0)
 		aD.iX = 0, aD.iY = 0, aD.iWidth = w, aD.iHeight = h;
 	TInt x0 = Max(aD.iX, 0), y0 = Max(aD.iY, 0);
-	TInt x1 = Min(aD.iX + aD.iWidth, w), y1 = Min(aD.iY + aD.iHeight, h);
+	TInt x1 = (TInt)Min((TInt64)aD.iX + aD.iWidth, (TInt64)w), y1 = (TInt)Min((TInt64)aD.iY + aD.iHeight, (TInt64)h);
 	if (x0 >= x1 || y0 >= y1)
 		x0 = y0 = x1 = y1 = 0;									// all outside: a flip with nothing to clean
 	aD.iX = x0, aD.iY = y0, aD.iWidth = x1 - x0, aD.iHeight = y1 - y0;
@@ -383,10 +387,10 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 		if (p.iAlpha > 255 || (nv12 ? b.iFormat != KNeoDisplayFormatNv12 : b.iFormat != KNeoDisplayFormatXrgb8888 ||
 				(p.iFormat != KNeoDisplayFormatXrgb8888 && p.iFormat != KNeoDisplayFormatArgb8888)) ||
 			(p.iFlags & ~(KNeoDisplayPlanePremultiplied | KNeoDisplayPlaneBt709)) ||
-			s.iX < 0 || s.iY < 0 || s.iWidth <= 0 || s.iHeight <= 0 || s.iX + s.iWidth > bw ||
-			s.iY + s.iHeight > (TInt)b.iHeight || dw <= 0 || dh <= 0 ||
-			p.iX < 0 || p.iY < 0 || p.iX + dw > w || p.iY + dh > h ||
-			(vid && (!video || !i || videos > 1)) || (nv12 && ((s.iX | s.iY | s.iWidth | s.iHeight) & 1)) ||
+			!NeoDisplay_Fits(s.iX, s.iWidth, bw) || !NeoDisplay_Fits(s.iY, s.iHeight, b.iHeight) ||
+			!NeoDisplay_Fits(p.iX, dw, w) || !NeoDisplay_Fits(p.iY, dh, h) ||
+			(vid && (!video || !i || videos > 1 || p.iFormat == KNeoDisplayFormatArgb8888)) ||	// VIG1: opaque
+			(nv12 && ((s.iX | s.iY | s.iWidth | s.iHeight) & 1)) ||
 			(!i && (s.iX || s.iY || s.iWidth != w || s.iHeight != h || p.iX || p.iY)))
 			return KErrArgument;
 		hw[i].iPhys = b.iPhys, hw[i].iKern = b.iKern, hw[i].iStride = b.iStride, hw[i].iFormat = p.iFormat;
@@ -396,6 +400,8 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 		hw[i].iDstWidth = dw, hw[i].iDstHeight = dh;
 		bufs |= 1u << p.iBuffer;
 		}
+	if (NeoDisplayHw_Check(hw, aC.iCount) != KErrNone)			// the board's limits (scaling, line length) too
+		return KErrArgument;
 	// DP4 (dp4-miss): cleaned before the busy check, so a caller can clean while the last commit is still in flight
 	// (KErrNotReady: cleaned, not committed) and commit with no clean right after it lands, inside the short gap
 	// between the frame report and the next latch
@@ -404,7 +410,8 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 		const TNeoDisplayRect& c = aC.iPlanes[i].iClean;
 		const SBuf& b = Bufs[aC.iPlanes[i].iBuffer];
 		TInt bw = b.iFormat == KNeoDisplayFormatNv12 ? b.iStride : b.iStride / 4;
-		TInt x0 = Max(c.iX, 0), y0 = Max(c.iY, 0), x1 = Min(c.iX + c.iWidth, bw), y1 = Min(c.iY + c.iHeight, (TInt)b.iHeight);
+		TInt x0 = Max(c.iX, 0), y0 = Max(c.iY, 0);
+		TInt x1 = (TInt)Min((TInt64)c.iX + c.iWidth, (TInt64)bw), y1 = (TInt)Min((TInt64)c.iY + c.iHeight, (TInt64)b.iHeight);
 		if (c.iWidth > 0 && c.iHeight > 0 && x0 < x1 && y0 < y1)
 			{
 			TNeoDisplayRect r = { x0, y0, x1 - x0, y1 - y0 };

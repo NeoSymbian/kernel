@@ -169,7 +169,8 @@ TInt NeoDisplayHw_Restore() { return KErrNone; }				// the framebuffer is the bo
 
 // DP3: the plane list composed by the CPU into the framebuffer at once; Commit(NULL, 0) leaves the last picture (the
 // window server repaints over it, as after a channel closes)
-TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
+// the composer takes the crop 1:1 (no video caps here: the LDD sends no scaled or NV12 plane)
+TInt NeoDisplayHw_Check(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	{
 	TInt w = A64_FbWidth, h = A64_FbHeight;
 	if (!A64_FbLinear() || aCount < 0 || aCount > KNeoDisplayHwMaxPlanes)
@@ -179,10 +180,19 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 		const TNeoDisplayHwPlane& p = aPlanes[i];
 		const TNeoDisplayRect& s = p.iSrc;
 		if ((p.iFormat != KNeoDisplayFormatXrgb8888 && p.iFormat != KNeoDisplayFormatArgb8888) || p.iAlpha > 255 ||
-			s.iWidth <= 0 || s.iHeight <= 0 || s.iX < 0 || s.iY < 0 || s.iX + s.iWidth > (TInt)p.iStride / 4 ||
-			p.iX < 0 || p.iY < 0 || p.iX + s.iWidth > w || p.iY + s.iHeight > h)
+			!NeoDisplay_Fits(s.iX, s.iWidth, p.iStride / 4) || !NeoDisplay_Fits(s.iY, s.iHeight, KMaxTInt) ||
+			!NeoDisplay_Fits(p.iX, s.iWidth, w) || !NeoDisplay_Fits(p.iY, s.iHeight, h))
 			return KErrArgument;
 		}
+	return KErrNone;
+	}
+
+TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
+	{
+	TInt w = A64_FbWidth, h = A64_FbHeight;
+	TInt r = NeoDisplayHw_Check(aPlanes, aCount);
+	if (r != KErrNone)
+		return r;
 	if (aCount)
 		NeoDisplay_Compose((TUint32*)A64_FbLinear(), A64_FbStride, w, h, aPlanes, aCount, 0);
 	return KErrNone;

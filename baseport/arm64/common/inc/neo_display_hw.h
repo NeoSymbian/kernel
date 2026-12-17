@@ -40,6 +40,14 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
 // a buffer (NeoDisplay_Frame's aLatched says when it is on screen). The board sets KNeoDisplayCapPlanes in its Info
 // when it has this. KErrArgument: a plane the board can't show; KErrNotReady: not its pipeline
 TInt NeoDisplayHw_Planes(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
+// DP5, any context, no side effects: KErrNone if NeoDisplayHw_Planes would take this stack (the LDD checks before it
+// queues one, so a queued stack never fails at the frame boundary), else KErrArgument
+TInt NeoDisplayHw_Check(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
+// [aPos, aPos + aLen) inside [0, aMax), without the sum (a user's iX + iWidth can wrap past KMaxTInt)
+inline TBool NeoDisplay_Fits(TInt aPos, TInt aLen, TInt aMax)
+	{
+	return aPos >= 0 && aLen > 0 && aLen <= aMax && aPos <= aMax - aLen;
+	}
 // thread context: what the screen shows now, as three words: [0] and [1] the picture twice (bonito: LM_0's MISR CRC
 // over two frames; virt: a hash of the framebuffer), equal pictures give equal words; [2] health since the last commit
 // (bonito: bit 0 an INTF_1 underrun, bits 1/2 VBIF pending/source errors, bit 3 the MISR not done; virt: 0)

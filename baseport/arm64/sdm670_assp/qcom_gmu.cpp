@@ -223,11 +223,11 @@ static void RpmhInit()
 	Rscc(ERsccMatchLo, 0x4510);
 	Rscc(ERsccMatchHi, 0x4514);
 	static const TUint32 KRscSeq[5] = { 0xa7a506a0, 0xa1e6a6e7, 0xa2e081e1, 0xe9a982e2, 0x0020e8a8 };
-	static const TUint32 KPdcSeq[5] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
+	static const TUint32 KPdcProg[5] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
 	for (TInt i = 0; i < 5; ++i)
 		{
 		Rscc(ERsccSeqMem + 4 * i, KRscSeq[i]);
-		R(KPdcSeq + 4 * i) = KPdcSeq[i];
+		R(KPdcSeq + 4 * i) = KPdcProg[i];						// (a local KPdcSeq shadowed the address: GX3 review)
 		}
 	const TUint32 addr[3] = { ArcMx, ArcCx, ArcGfx };			// sdm845's 0x30010, 0x30000, 0x30080
 	const TUint32 sleep[3] = { 1, 0, 0 }, wake[3] = { 2, 3, 3 };	// level indices: MX retention, CX/GFX off; awake

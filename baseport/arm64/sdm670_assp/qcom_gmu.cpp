@@ -556,6 +556,16 @@ TInt NeoGpuHw_Param(TUint32 aParam, TUint64& aValue)
 	case ENeoGpuParamVaSize:
 		aValue = KAdrenoVaSize;
 		return KErrNone;
+	case ENeoGpuParamGmemBase:									// a6xx: GMEM at GPU address 0x100000
+		aValue = 0x100000;
+		return KErrNone;
+	case ENeoGpuParamTimestamp:									// the 19.2 MHz always-on counter, as the GPU's own
+		{
+		TUint64 t;
+		__asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(t));
+		aValue = t;
+		return KErrNone;
+		}
 		}
 	return KErrNotSupported;
 	}

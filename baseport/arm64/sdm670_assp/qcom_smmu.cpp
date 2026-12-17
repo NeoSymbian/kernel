@@ -10,6 +10,9 @@
 // sequence follows Linux arm-smmu.c (context bank, then S2CR, then SMR).
 // GX1: a second instance, the Adreno SMMU (DTB iommu@5040000, "qcom,adreno-smmu", SMMUv2): unit 1 of Smmu_Attach,
 // for the GMU's stream 5. Same register map; no ACTLR write there (Linux's ACTLR table is MMU-500-only).
+// GX2: the GPU's own context there (Smmu_AttachSplit: TTBR1 global, TTBR0 per address space) over page tables its
+// driver owns (Smmu_Pt*, qcom_adreno.cpp). Its registers read here: IDR0-2, the SMRs and S2CRs (ABL never powers the
+// GPU, so the unit is at reset: GX1's Smmu_Enable sets it up), and bank 0's SCTLR/FSR/FAR/TTBR0.
 // shortcut: the identity context uses 1 GB blocks over the low 4 GB (its devices see all of RAM).
 #include <kernel/kern_priv.h>
 #include <platform.h>
@@ -19,14 +22,14 @@
 const TInt KUnits = 2;
 static const TUint32 KBase[KUnits] = { 0x15000000, 0x05040000 };	// apps (MMU-500), Adreno
 // GR0
-enum { ECr0 = 0x000, EIdr0 = 0x020, EIdr1 = 0x024, ETlbiAllNsnh = 0x068, ETlbGSync = 0x070, ETlbGStatus = 0x074,
-	ESmr = 0x800, ES2cr = 0xc00 };
+enum { ECr0 = 0x000, EIdr0 = 0x020, EIdr1 = 0x024, EIdr2 = 0x028, ETlbiAllNsnh = 0x068, ETlbGSync = 0x070,
+	ETlbGStatus = 0x074, ESmr = 0x800, ES2cr = 0xc00 };
 // GR1 (one page up)
 enum { ECbar = 0x000, ECba2r = 0x800 };
 // a context bank
-enum { ESctlr = 0x000, EActlr = 0x004, ETcr2 = 0x010, ETtbr0 = 0x020, ETcr = 0x030, EMair0 = 0x038, EMair1 = 0x03c,
-	EFsr = 0x058, EFar = 0x060, EFsynr0 = 0x068, ETlbiVa = 0x600, ETlbiAll = 0x618, ETlbSync = 0x7f0,
-	ETlbStatus = 0x7f4 };
+enum { ESctlr = 0x000, EActlr = 0x004, ETcr2 = 0x010, ETtbr0 = 0x020, ETtbr1 = 0x028, ETcr = 0x030, EContextIdr = 0x034,
+	EMair0 = 0x038, EMair1 = 0x03c, EFsr = 0x058, EFar = 0x060, EFsynr0 = 0x068, ETlbiVa = 0x600, ETlbiAll = 0x618,
+	ETlbSync = 0x7f0, ETlbStatus = 0x7f4 };
 // descriptors: valid, AttrIndx 0 (MAIR attr 0: normal non-cacheable), AP 01 (read/write at any level), SH 10 (outer),
 // AF (bit 10); a block has bit 1 clear, a level-3 page and a table have it set
 const TUint64 KBlock = 1 | (1ull << 6) | (2ull << 8) | (1ull << 10), KPage = KBlock | 2, KTable = 3;
@@ -78,7 +81,8 @@ static void Geometry(TInt aU = 0)
 static TBool Fits(TInt aU) { return aU == 0 || (2 * Unit[aU].iNumPage * Unit[aU].iPage <= 0x10000 && Unit[aU].iSmrs); }
 
 // aPages zeroed pages of physically contiguous RAM, mapped non-cacheable (the walks are non-cacheable too)
-static TInt Tables(TInt aPages, TPhysAddr& aPhys, volatile TUint64*& aLin)
+// (aChunk: the mapping, for a caller that frees the tables again)
+static TInt Tables(TInt aPages, TPhysAddr& aPhys, volatile TUint64*& aLin, DPlatChunkHw** aChunk = NULL)
 	{
 	NKern::ThreadEnterCS();
 	TInt r = Epoc::AllocPhysicalRam(aPages << 12, aPhys);
@@ -88,6 +92,8 @@ static TInt Tables(TInt aPages, TPhysAddr& aPhys, volatile TUint64*& aLin)
 	NKern::ThreadLeaveCS();
 	if (r != KErrNone)
 		return r;
+	if (aChunk)
+		*aChunk = chunk;
 	aLin = (volatile TUint64*)chunk->LinearAddress();
 	for (TInt i = 0; i < aPages * 512; ++i)
 		aLin[i] = 0;
@@ -388,4 +394,200 @@ TUint32 Smmu_Enable(TInt aUnit)
 	NKern::FMSignal(&SmrLock);
 	__e32_memory_barrier();
 	return cr0;
+	}
+
+// ---- GX2: the Adreno GPU's context (docs hardware/gpu.md section 5) and page tables its driver owns
+// The bank as Linux's qcom_adreno_smmu leaves it for the GPU: TTBR1 split, the global (kernel) table in TTBR1 for the
+// upper VAs, a per-address-space table in TTBR0 (switched by the CP's CP_SMMU_TABLE_UPDATE, or by the CPU), ASID 0
+// everywhere (A1 = 0); SCTLR with HUPCF (later transactions go on after a fault: the GPU doesn't hang), CFRE (the
+// faulting access is aborted, CFCFG 0: no stall) and CFIE (the context interrupt).
+TInt Smmu_AttachSplit(TInt aUnit, TUint32 aStream, TInt aCb, TPhysAddr aTtbr0, TPhysAddr aTtbr1)
+	{
+	const TInt u = aUnit;
+	if (u < 0 || u >= KUnits || aCb < 0)
+		return KErrArgument;
+	Geometry(u);
+	TUint32 idr2 = G0(EIdr2, u);
+	if (!Fits(u) || aCb >= Unit[u].iCbs || ((idr2 >> 8) & 0xf) < 5)	// UBS 5: a 49-bit bus, sign-extended at bit 48
+		{
+		Kern::Printf("[smmu] split: unit %d bank %d of %d, idr2 %08x: not supported", u, aCb, Unit[u].iCbs, idr2);
+		return KErrNotSupported;
+		}
+	TBool ours = EFalse;
+	for (TInt n = 0; n < Unit[u].iSmrs; ++n)					// the bank: no stream but ours routed there
+		{
+		TUint32 smr = G0(ESmr + 4 * n, u), s2cr = G0(ES2cr + 4 * n, u);
+		if ((smr >> 31) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0xff) == (TUint32)aCb)
+			{
+			if ((smr & 0x7fff) != aStream || ((smr >> 16) & 0x7fff))
+				return KErrInUse;
+			ours = ETrue;
+			}
+		}
+	if (!ours && (C(aCb, ESctlr, u) & 1))
+		return KErrInUse;										// someone else's live bank
+	G1(ECba2r + 4 * aCb, u) = 1;								// VA64
+	G1(ECbar + 4 * aCb, u) = (0xfu << 12) | (1u << 16) | (3u << 8);	// as Program
+	C(aCb, ESctlr, u) = 0;
+	C(aCb, ETcr2, u) = 0x00038075;								// as Program: PASize 48 bits, 16-bit ASID, SEP upstream
+	*(volatile TUint64*)&C(aCb, ETtbr0, u) = aTtbr0;			// ASID 0
+	*(volatile TUint64*)&C(aCb, ETtbr1, u) = aTtbr1;
+	C(aCb, ETcr, u) = 16 | (16u << 16) | (2u << 30);			// T0SZ = T1SZ = 16, TG0 4 KB, TG1 4 KB, walks NC, A1 0
+	C(aCb, EContextIdr, u) = 0;
+	C(aCb, EMair0, u) = 0xf404ff44;
+	C(aCb, EMair1, u) = 0;
+	C(aCb, EFsr, u) = 0xffffffff;
+	C(aCb, ETlbiAll, u) = 0;
+	C(aCb, ETlbSync, u) = 0;
+	Wait(C(aCb, ETlbStatus, u));
+	C(aCb, ESctlr, u) = 1 | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 8);	// M TRE AFE CFRE CFIE HUPCF
+	__e32_memory_barrier();
+	TInt smr = Route(aStream, 0, aCb, ETrue, u);
+	if (smr < 0)
+		{
+		C(aCb, ESctlr, u) = 0;
+		return smr;
+		}
+	Kern::Printf("[smmu] split context: unit %d stream %x -> SMR %d, bank %d; ttbr0 %08x ttbr1 %08x; sctlr %08x tcr %08x "
+		"idr2 %08x", u, aStream, smr, aCb, (TUint32)aTtbr0, (TUint32)aTtbr1, C(aCb, ESctlr, u), C(aCb, ETcr, u), idr2);
+	return KErrNone;
+	}
+
+static void TlbiAll(TInt aU, TInt aCb)
+	{
+	C(aCb, ETlbiAll, aU) = 0;
+	C(aCb, ETlbSync, aU) = 0;
+	Wait(C(aCb, ETlbStatus, aU));
+	}
+
+void Smmu_SetTtbr0(TInt aUnit, TInt aCb, TPhysAddr aTtbr0)
+	{
+	*(volatile TUint64*)&C(aCb, ETtbr0, aUnit) = aTtbr0;
+	__e32_memory_barrier();
+	TlbiAll(aUnit, aCb);
+	}
+
+TUint64 Smmu_Ttbr0(TInt aUnit, TInt aCb) { return *(volatile TUint64*)&C(aCb, ETtbr0, aUnit); }
+void Smmu_TlbiAll(TInt aUnit, TInt aCb) { TlbiAll(aUnit, aCb); }
+
+TUint32 Smmu_BankFault(TInt aUnit, TInt aCb, TUint64& aFar, TUint32& aFsynr0, TUint32& aSid)
+	{
+	TUint32 fsr = C(aCb, EFsr, aUnit);
+	if (!fsr)
+		return 0;
+	aFar = *(volatile TUint64*)&C(aCb, EFar, aUnit);
+	aFsynr0 = C(aCb, EFsynr0, aUnit);
+	aSid = G1(0x400 + 4 * aCb, aUnit) & 0xffff;				// CBFRSYNRA: the faulting stream
+	C(aCb, EFsr, aUnit) = fsr;									// write-one-to-clear: the line drops
+	return fsr;
+	}
+
+// Caller-owned stage-1 tables over [iBase, iBase + 4 GB): level 0, level 1 and four level-2 tables contiguous (6
+// pages), level-3 tables made as mappings need them (one per 2 MB), each its own mapping so it can be freed.
+struct SSmmuPt { TUint64 iBase; TPhysAddr iTbl; volatile TUint64* iL0; DPlatChunkHw* iChunk; DPlatChunkHw* iL3[KL3s]; };
+
+TInt Smmu_PtNew(SSmmuPt*& aPt, TUint64 aBase)
+	{
+	aPt = NULL;
+	if ((aBase & 0x3fffffff) || aBase + 0x100000000ull > (1ull << 39))	// whole GBs, under level-0 entry 0
+		return KErrArgument;
+	NKern::ThreadEnterCS();
+	SSmmuPt* p = (SSmmuPt*)Kern::AllocZ(sizeof(SSmmuPt));
+	NKern::ThreadLeaveCS();
+	if (!p)
+		return KErrNoMemory;
+	TInt r = Tables(6, p->iTbl, p->iL0, &p->iChunk);
+	if (r != KErrNone)
+		{
+		NKern::ThreadEnterCS();
+		Kern::Free(p);
+		NKern::ThreadLeaveCS();
+		return r;
+		}
+	p->iBase = aBase;
+	p->iL0[0] = (p->iTbl + 0x1000) | KTable;
+	for (TUint32 i = 0; i < 4; ++i)
+		p->iL0[512 + (TUint32)(aBase >> 30) + i] = (p->iTbl + 0x2000 + 0x1000 * i) | KTable;
+	Dsb();
+	aPt = p;
+	return KErrNone;
+	}
+
+TPhysAddr Smmu_PtRoot(const SSmmuPt* aPt) { return aPt->iTbl; }
+
+static void FreeChunk(DPlatChunkHw* aChunk)
+	{
+	TPhysAddr phys = aChunk->PhysicalAddress();
+	TInt size = aChunk->iSize;
+	aChunk->Close(NULL);
+	Epoc::FreePhysicalRam(phys, size);
+	}
+
+void Smmu_PtFree(SSmmuPt* aPt)
+	{
+	if (!aPt)
+		return;
+	NKern::ThreadEnterCS();
+	for (TInt i = 0; i < KL3s; ++i)
+		if (aPt->iL3[i])
+			FreeChunk(aPt->iL3[i]);
+	FreeChunk(aPt->iChunk);
+	Kern::Free(aPt);
+	NKern::ThreadLeaveCS();
+	}
+
+static TBool PtRange(const SSmmuPt* aPt, TUint64 aVa, TUint32 aSize)
+	{
+	return aPt && !(aVa & 0xfff) && !(aSize & 0xfff) && aSize && aVa >= aPt->iBase
+		&& aVa - aPt->iBase + aSize <= 0x100000000ull;
+	}
+
+static volatile TUint64* PtL3(const SSmmuPt* aPt, TUint32 aIndex)	// aIndex: the page's number from iBase
+	{
+	DPlatChunkHw* c = aPt->iL3[aIndex >> 9];
+	return c ? (volatile TUint64*)c->LinearAddress() + (aIndex & 511) : NULL;
+	}
+
+TInt Smmu_PtMap(SSmmuPt* aPt, TUint64 aVa, TPhysAddr aPhys, TUint32 aSize, TUint32 aFlags)
+	{
+	if (!PtRange(aPt, aVa, aSize) || (aPhys & 0xfff))
+		return KErrArgument;
+	TUint32 first = (TUint32)((aVa - aPt->iBase) >> 12), n = aSize >> 12;
+	for (TUint32 i = 0; i < n; ++i)
+		if (volatile TUint64* e = PtL3(aPt, first + i))
+			if (*e & 1)
+				return KErrAlreadyExists;
+	TUint64 attr = KPage | (aFlags & ESmmuPtReadOnly ? 1ull << 7 : 0) | (aFlags & ESmmuPtNotGlobal ? 1ull << 11 : 0);
+	if (aFlags & ESmmuPtPrivileged)
+		attr &= ~(1ull << 6);									// AP[1] clear: privileged accesses only
+	for (TUint32 i = 0; i < n; ++i)
+		{
+		TUint32 idx = first + i;
+		if (!aPt->iL3[idx >> 9])
+			{
+			TPhysAddr p;
+			volatile TUint64* lin;
+			TInt r = Tables(1, p, lin, &aPt->iL3[idx >> 9]);
+			if (r != KErrNone)
+				{
+				Smmu_PtUnmap(aPt, aVa, i << 12);
+				return r;
+				}
+			aPt->iL0[1024 + (idx >> 9)] = p | KTable;			// the four level-2 tables follow level 1, in VA order
+			}
+		*PtL3(aPt, idx) = (aPhys + ((TUint64)i << 12)) | attr;
+		}
+	Dsb();														// new entries only: invalid ones are never cached
+	return KErrNone;
+	}
+
+void Smmu_PtUnmap(SSmmuPt* aPt, TUint64 aVa, TUint32 aSize)
+	{
+	if (!PtRange(aPt, aVa, aSize))
+		return;
+	TUint32 first = (TUint32)((aVa - aPt->iBase) >> 12);
+	for (TUint32 i = 0; i < aSize >> 12; ++i)
+		if (volatile TUint64* e = PtL3(aPt, first + i))
+			*e = 0;
+	Dsb();
 	}

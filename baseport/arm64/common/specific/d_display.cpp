@@ -640,7 +640,10 @@ static TUint32 Over(TUint32 aS, TUint32 aD, const TNeoDisplayHwPlane& aP, TInt a
 	if (argb && (aP.iFlags & KNeoDisplayPlanePremultiplied))
 		{
 		for (TInt sh = 0; sh < 24; sh += 8)
-			out |= Min(Mix((aS >> sh) & 0xff, 0, A, aRound) + Mix((aD >> sh) & 0xff, 0, 255 - fa, aRound), 255u) << sh;
+			{
+			TUint32 c = Mix((aS >> sh) & 0xff, 0, A, aRound) + Mix((aD >> sh) & 0xff, 0, 255 - fa, aRound);
+			out |= (c > 255 ? 255 : c) << sh;
+			}
 		return out;
 		}
 	if (fa == 255)

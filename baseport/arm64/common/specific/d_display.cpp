@@ -315,7 +315,7 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 		const TNeoDisplayRect& s = p.iSrc;
 		if (p.iBuffer >= (TUint32)KNeoDisplayMaxBuffers || !Bufs[p.iBuffer].iChunk || p.iAlpha > 255 ||
 			(p.iFormat != KNeoDisplayFormatXrgb8888 && p.iFormat != KNeoDisplayFormatArgb8888) ||
-			(p.iFlags & ~(KNeoDisplayPlanePremultiplied | KNeoDisplayPlaneClean)) ||
+			(p.iFlags & ~KNeoDisplayPlanePremultiplied) ||
 			s.iX < 0 || s.iY < 0 || s.iWidth <= 0 || s.iHeight <= 0 || s.iX + s.iWidth > w || s.iY + s.iHeight > h ||
 			p.iX < 0 || p.iY < 0 || p.iX + s.iWidth > w || p.iY + s.iHeight > h ||
 			(!i && (s.iX || s.iY || s.iWidth != w || s.iHeight != h || p.iX || p.iY)))
@@ -332,8 +332,15 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 	if (busy)
 		return KErrNotReady;
 	for (TUint32 i = 0; i < aC.iCount; ++i)
-		if (aC.iPlanes[i].iFlags & KNeoDisplayPlaneClean)
-			Clean(Bufs[aC.iPlanes[i].iBuffer], aC.iPlanes[i].iSrc);
+		{
+		const TNeoDisplayRect& c = aC.iPlanes[i].iClean;
+		TInt x0 = Max(c.iX, 0), y0 = Max(c.iY, 0), x1 = Min(c.iX + c.iWidth, w), y1 = Min(c.iY + c.iHeight, h);
+		if (c.iWidth > 0 && c.iHeight > 0 && x0 < x1 && y0 < y1)
+			{
+			TNeoDisplayRect r = { x0, y0, x1 - x0, y1 - y0 };
+			Clean(Bufs[aC.iPlanes[i].iBuffer], r);
+			}
+		}
 	TInt r = NeoDisplayHw_Planes(hw, aC.iCount);
 	if (r != KErrNone)
 		return r;

@@ -55,7 +55,7 @@ enum TNeoDisplayRequest
 	};
 const TUint KNeoDisplayCancelVsync = 1, KNeoDisplayCancelPresented = 2;	// DoCancel mask bits
 
-const TInt KNeoDisplayMaxBuffers = 3;						// allocated + imported, per channel
+const TInt KNeoDisplayMaxBuffers = 8;						// allocated + imported, per channel (3 before DP4)
 const TUint32 KNeoDisplayFormatXrgb8888 = 0x34325258;		// DRM fourcc 'XR24': 32 bpp, B G R x in memory; v1's only format
 
 // TNeoDisplayInfo iCaps
@@ -112,8 +112,6 @@ struct TNeoDisplayFrame
 const TInt KNeoDisplayMaxPlanes = 4;
 const TUint32 KNeoDisplayFormatArgb8888 = 0x34325241;		// DRM fourcc 'AR24': B G R A in memory
 const TUint32 KNeoDisplayPlanePremultiplied = 0x1;			// iFlags: ARGB colours already multiplied by their alpha
-const TUint32 KNeoDisplayPlaneClean = 0x2;					// iFlags: the CPU wrote the crop since this buffer was last shown:
-															// clean it from the caches first (as a Present's damage)
 struct TNeoDisplayPlane
 	{
 	TUint32 iBuffer;										// a buffer id
@@ -122,6 +120,9 @@ struct TNeoDisplayPlane
 	TInt32 iX, iY;											// where the crop's top left goes on the screen
 	TUint32 iAlpha;											// plane alpha, 0..255
 	TUint32 iFlags;
+	TNeoDisplayRect iClean;									// what the CPU wrote into this buffer since it was last
+															// shown (buffer pixels; cleaned from the caches first, as a
+															// Present's damage); iWidth or iHeight 0: nothing
 	};
 
 struct TNeoDisplayCommit

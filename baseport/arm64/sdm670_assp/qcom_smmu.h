@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // qcom_smmu.h -- the apps SMMU (MMU-500 at 0x15000000, qcom_smmu.cpp): an identity-mapped context for some streams
 // (telephony C5b: IPA's 0x720/0x722), and translating contexts with their own page tables (Venus VN3); the same
-// translating contexts on the Adreno SMMU at 0x5040000 (GX1).
+// translating contexts on the Adreno SMMU at 0x5040000 (GX1), and its GPU context with split tables (GX2).
 #ifndef QCOM_SMMU_H
 #define QCOM_SMMU_H
 
@@ -26,4 +26,24 @@ void Smmu_Ids(TInt aUnit, TUint32& aCr0, TUint32& aIdr0, TUint32& aIdr1);	// sCR
 // a unit still in CLIENTPD (nobody set it up): every stream match invalid, S2CRs bypass, banks off, then CLIENTPD
 // cleared. Leaves a set-up unit alone. Returns sCR0 as it was.
 TUint32 Smmu_Enable(TInt aUnit);
+
+// GX2, the Adreno GPU's context (thread context unless said): stream aStream exact-matched to bank aCb of unit aUnit
+// with split tables, aTtbr1 the global table (upper VAs), aTtbr0 an address space's (lower VAs); context fault
+// interrupt on. KErrInUse if another stream or owner holds the bank, KErrNotSupported if the unit's VAs are < 48 bits.
+TInt Smmu_AttachSplit(TInt aUnit, TUint32 aStream, TInt aCb, TPhysAddr aTtbr0, TPhysAddr aTtbr1);
+void Smmu_SetTtbr0(TInt aUnit, TInt aCb, TPhysAddr aTtbr0);	// from the CPU, then TLBIALL: only while the GPU is idle
+TUint64 Smmu_Ttbr0(TInt aUnit, TInt aCb);					// what the bank holds (shows whether the CP switched it)
+void Smmu_TlbiAll(TInt aUnit, TInt aCb);					// after unmapping
+// the bank's fault: FSR (0 = none), FAR, FSYNR0, the stream (CBFRSYNRA); a fault is cleared. Any context.
+TUint32 Smmu_BankFault(TInt aUnit, TInt aCb, TUint64& aFar, TUint32& aFsynr0, TUint32& aSid);
+
+// Stage-1 page tables a driver owns (the Adreno address spaces): 4 KB pages over [aBase, aBase + 4 GB), aBase whole GBs
+// below 508 GB. Map/Unmap of one table aren't locked against each other; the caller invalidates the TLB after Unmap.
+struct SSmmuPt;
+enum TSmmuPtFlags { ESmmuPtReadOnly = 1, ESmmuPtPrivileged = 2, ESmmuPtNotGlobal = 4 };
+TInt Smmu_PtNew(SSmmuPt*& aPt, TUint64 aBase);
+void Smmu_PtFree(SSmmuPt* aPt);								// nothing may walk it any more
+TPhysAddr Smmu_PtRoot(const SSmmuPt* aPt);					// for TTBRn
+TInt Smmu_PtMap(SSmmuPt* aPt, TUint64 aVa, TPhysAddr aPhys, TUint32 aSize, TUint32 aFlags);	// KErrAlreadyExists
+void Smmu_PtUnmap(SSmmuPt* aPt, TUint64 aVa, TUint32 aSize);
 #endif

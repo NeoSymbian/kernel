@@ -19,6 +19,7 @@
 #include "qcom_gpucc.h"
 #include "neo_gpu.h"
 #include "neo_gpu_hw.h"
+#include "qcom_adreno.h"
 #include "a64_device.h"
 #include "a64_dbgmon.h"
 
@@ -509,8 +510,11 @@ static TInt Boot(const TNeoGpuFw& aFw)
 // ---- the NeoGpu LDD's hook (neo_gpu_hw.h)
 TInt NeoGpuHw_Probe() { return KErrNone; }
 
+static const TNeoGpuFw* KeptFw;								// d_gpu.cpp's images, kept for the boot: the CP's (GX3)
+
 TInt NeoGpuHw_Start(const TNeoGpuFw& aFw)
 	{
+	KeptFw = &aFw;
 	if (Step == 4)
 		return KErrNone;
 	if (Step)
@@ -551,8 +555,13 @@ TInt NeoGpuHw_Param(TUint32 aParam, TUint64& aValue)
 	}
 
 // ---- the monitor's "gpu" (each line < 256 bytes)
-void Gpu_Monitor(TInt, const TPtrC8*, const TUint64*)
+void Gpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64*)
 	{
+	if (aArgc >= 2)
+		{
+		Adreno_Monitor(aArgc, aArg, KeptFw, Step == 4);			// gpu cp, gpu selftest (qcom_adreno.cpp, GX3)
+		return;
+		}
 	static const char* const KSteps[] = { "off (GPUINIT starts it)", "powering", "gmu booting", "gx on, hfi", "running" };
 	TBuf8<120> cc;
 	GpuCc_Report(cc);
@@ -572,6 +581,7 @@ void Gpu_Monitor(TInt, const TPtrC8*, const TUint64*)
 		OldCr0, i0, i1, Ctx, fsr, (TUint32)far, fsynr);
 	A64Mon_Say("gpu: rbbm %08x %08x %08x (chip id %08x), speed bin %d, max %d MHz, %d levels", Rbbm[0], Rbbm[1], Rbbm[2],
 		KChipId, Bin, MaxMhz, GxLevels ? GxLevels - 1 : 0);
+	Adreno_Status();
 	}
 
 static TA64DevState GpuStatus(TDes8& aDetail)

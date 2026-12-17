@@ -42,8 +42,9 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
 TInt NeoDisplayHw_Signature(TUint32* aSig);
 // thread context, for diagnosis (planetest steps): KNeoDisplayOptInfo returns a board word (bonito: LM_0's
 // LM_OP_MODE); KNeoDisplayOptPipes sets which pipe takes plane i (bonito: nibble i, 0 VIG0, 1-3 DMA0-2; 0 = default);
-// KNeoDisplayOptLmOp sets LM_OP_MODE's low bits for the following commits (-1: ABL's). KErrNotSupported elsewhere
-enum { KNeoDisplayOptInfo, KNeoDisplayOptPipes, KNeoDisplayOptLmOp };
+// KNeoDisplayOptLmOp sets LM_OP_MODE's low bits for the following commits (-1: ABL's); KNeoDisplayOptDump prints the
+// pipes' and LM_0's registers (bonito). KErrNotSupported elsewhere
+enum { KNeoDisplayOptInfo, KNeoDisplayOptPipes, KNeoDisplayOptLmOp, KNeoDisplayOptDump };
 TInt NeoDisplayHw_Option(TInt aKey, TInt aValue);
 // the CPU composer (d_display.cpp): aPlanes over black into aDst, 0xff in every alpha byte. aRound: how a blend of
 // colours s over d with alpha a rounds: 0 (s*a + d*(255-a) + 127) / 255, 1 the same truncated, 2 a' = a + (a >> 7)

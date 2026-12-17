@@ -24,7 +24,8 @@
 //   dpu fliptest [kick]     buffers 1 and 2 alternated 120 times; latch latency, frames, mid-frame latches
 //   dpu planetest [kick] [steps] [secs]   DP3 (d_display.cpp): a 4-plane commit vs the CPU's picture of it on VIG0, by
 //                           MISR; kick: commit the command-mode way (autorefresh off, FLUSH + START), not under
-//                           autorefresh; steps: the diagnosis (one plane at a time, each pipe, format, crop, position, z)
+//                           autorefresh; steps: the diagnosis (one plane at a time, each pipe, format, crop, position, z);
+//                           colors: solid colours DMA2 vs VIG0, the background via DMA2, a card's offset, the registers
 // DP3: NeoDisplayHw_Commit stacks up to 4 planes on LM_0: VIG0, DMA2, DMA1, DMA0 at blend stages 1..4.
 // Facts (offsets, bits, the order of the command-mode kick and of turning autorefresh off) from Linux
 // drivers/gpu/drm/msm/disp/dpu1 (dpu_hw_{sspp,ctl,pingpong,lm,intf,vbif,util}.c, dpu_encoder_phys_cmd.c); the code is
@@ -228,6 +229,40 @@ static TBool Known(TUint32 aPhys)							// only the splash or our buffers go out
 	return EFalse;
 	}
 
+// what each pipe and LM_0 are set to (DP3 diagnosis: VIG0's colour blocks vs the DMA pipes)
+static void DumpPipes()
+	{
+	static const TUint32 KBase[4] = { KVig0, KDma0, KDma1, KDma2 };
+	static const char* const KName[4] = { "vig0", "dma0", "dma1", "dma2" };
+	for (TInt i = 0; i < 4; ++i)
+		{
+		TUint32 b = KBase[i];
+		A64Mon_Say("%s: fmt %08x unpack %08x op %08x src %08x xy %08x size %08x out %08x at %08x stride %08x cc %08x"
+			" ubwc %08x fetch %08x dec %08x", KName[i], (TUint32)R(b + EFormat), (TUint32)R(b + EUnpack),
+			(TUint32)R(b + EOpMode), (TUint32)R(b + ESrc0), (TUint32)R(b + ESrcXy), (TUint32)R(b + ESrcSize),
+			(TUint32)R(b + EOutSize), (TUint32)R(b + EOutXy), (TUint32)R(b + EStride0), (TUint32)R(b + 0x3c),
+			(TUint32)R(b + 0x44), (TUint32)R(b + 0x48), (TUint32)R(b + 0xb4));
+		A64Mon_Say("%s: pe c0 %08x %08x %08x c12 %08x %08x %08x c3 %08x %08x %08x; multirect %08x; qos %08x %08x %08x %08x;"
+			" cdp %08x ts %08x", KName[i], (TUint32)R(b + 0x100), (TUint32)R(b + 0x104), (TUint32)R(b + 0x108),
+			(TUint32)R(b + 0x110), (TUint32)R(b + 0x114), (TUint32)R(b + 0x118), (TUint32)R(b + 0x120),
+			(TUint32)R(b + 0x124), (TUint32)R(b + 0x128), (TUint32)R(b + EMultiRect), (TUint32)R(b + 0x60),
+			(TUint32)R(b + 0x64), (TUint32)R(b + 0x68), (TUint32)R(b + 0x6c), (TUint32)R(b + 0x134), (TUint32)R(b + 0x130));
+		}
+	// VIG0's own blocks: QSEED3 (+0xa00: version, op mode, then sizes at +0xa40..), the 10-bit CSC (+0x1a00)
+	A64Mon_Say("vig0 scaler: ver %08x op %08x rgb2y %08x phase %08x %08x %08x; sizes src %08x uv %08x dst %08x lut %08x",
+		(TUint32)R(KVig0 + 0xa00), (TUint32)R(KVig0 + 0xa04), (TUint32)R(KVig0 + 0xa08), (TUint32)R(KVig0 + 0xa0c),
+		(TUint32)R(KVig0 + 0xa10), (TUint32)R(KVig0 + 0xa14), (TUint32)R(KVig0 + 0xa40), (TUint32)R(KVig0 + 0xa44),
+		(TUint32)R(KVig0 + 0xa48), (TUint32)R(KVig0 + 0xa4c));
+	A64Mon_Say("vig0 csc: op %08x %08x %08x %08x %08x %08x %08x %08x", (TUint32)R(KVig0 + 0x1a00),
+		(TUint32)R(KVig0 + 0x1a04), (TUint32)R(KVig0 + 0x1a08), (TUint32)R(KVig0 + 0x1a0c), (TUint32)R(KVig0 + 0x1a10),
+		(TUint32)R(KVig0 + 0x1a14), (TUint32)R(KVig0 + 0x1a18), (TUint32)R(KVig0 + 0x1a1c));
+	A64Mon_Say("lm0: op %08x out %08x border %08x %08x; stage 1-4 op/alpha %08x/%08x %08x/%08x %08x/%08x %08x/%08x;"
+		" ctl0 layer %08x ext %08x ext2 %08x", (TUint32)R(KLm0), (TUint32)R(KLm0 + 4), (TUint32)R(KLm0 + 8),
+		(TUint32)R(KLm0 + 0x10), (TUint32)R(KLm0 + 0x20), (TUint32)R(KLm0 + 0x24), (TUint32)R(KLm0 + 0x38),
+		(TUint32)R(KLm0 + 0x3c), (TUint32)R(KLm0 + 0x50), (TUint32)R(KLm0 + 0x54), (TUint32)R(KLm0 + 0x68),
+		(TUint32)R(KLm0 + 0x6c), (TUint32)Ctl(0, ELayerLm0), (TUint32)Ctl(0, ELayerExtLm0), (TUint32)Ctl(0, 0x70));
+	}
+
 static void Status()
 	{
 	A64Mon_Say("dpu: rev %08x mdss intr %08x; intr en %08x st %08x; intr2 en %08x st %08x", (TUint32)R(KTop + EHwRev),
@@ -255,6 +290,7 @@ static void Status()
 		(TUint32)R(KVbif + EVbifVersion), (TUint32)R(KVbif + EXinPndErr), (TUint32)R(KVbif + EXinSrcErr),
 		(TUint32)R(KVbif + EXinHalt1), (TUint32)R(KLm0 + ELmMisrCtrl), (TUint32)R(KLm0 + ELmMisrSig),
 		(TUint32)R(KIntf1 + EIntfMisrCtrl), (TUint32)R(KIntf1 + EIntfMisrSig));
+	DumpPipes();
 	for (TInt i = 0; i < KBufs; ++i)
 		if (Bufs[i].iLin)
 			A64Mon_Say("buf %d: 0x%08x%s", i, Bufs[i].iPhys, Bufs[i].iPhys == R(KVig0 + ESrc0) ? " (VIG0)" : "");
@@ -677,6 +713,9 @@ TInt NeoDisplayHw_Option(TInt aKey, TInt aValue)
 	case KNeoDisplayOptLmOp:
 		LmOp = aValue < 0 ? -1 : aValue & 0x7ff;
 		return KErrNone;
+	case KNeoDisplayOptDump:
+		DumpPipes();
+		return KErrNone;
 	default:
 		return KErrNotSupported;
 		}
@@ -769,5 +808,5 @@ void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		}
 	else
 		A64Mon_Say("dpu [irq [src <bit>] | vsynctest | presenttest [n] | buf <n> | flip <phys> [kick] [mask <hex>] | misr"
-			" | fliptest [kick] | planetest [kick] [steps] [secs]]");
+			" | fliptest [kick] | planetest [kick] [steps | colors] [secs]]");
 	}

@@ -925,6 +925,122 @@ static void PlaneSteps(TInt aHoldS)
 	A64Mon_Say("dpu planetest steps: %d/%d match (%d); boot framebuffer back: %d", ok, done, r < 0 ? r : 0, rr);
 	}
 
+static void Fill(STestBuf& aB, TInt aPixels, TUint32 aValue)
+	{
+	for (TInt i = 0; i < aPixels; ++i)
+		aB.iLin[i] = aValue;
+	Cache::SyncMemoryBeforeDmaWrite((TLinAddr)aB.iLin, aPixels * 4);
+	}
+
+// the second diagnosis, after steps showed every DMA plane differs whatever its pipe, format or stage:
+// 1. full-screen solid colours, DMA2 over VIG0 vs the colour on VIG0 alone: values only, no position. "= vig0 #k"
+//    names the colour whose VIG0 picture the DMA2 picture equals (a channel swap shows as another k; -1 none);
+// 2. the background on DMA2 at full screen over the same background on VIG0, vs VIG0 alone;
+// 3. a solid card at 100,100 over black, against the CPU's card moved by -2..2 px, then resized by -2..2 px;
+// 4. the pipes' and LM_0's registers with DMA2 staged (bonito)
+static void PlaneColors(TInt aHoldS)
+	{
+	SScene s;
+	STestBuf full;
+	memclr(&full, sizeof(full));
+	TInt r = SceneOpen(s);
+	if (r == KErrNone)
+		{
+		NKern::ThreadEnterCS();
+		r = NewTestBuf(full, s.iW * s.iH * 4);
+		NKern::ThreadLeaveCS();
+		}
+	if (r != KErrNone)
+		{
+		A64Mon_Say("dpu planetest colors: %d (-14: a channel is open)", r);
+		if (r != KErrInUse)
+			SceneClose(s, EFalse);
+		return;
+		}
+	const TInt W = s.iW, H = s.iH, N = W * H;
+	const TInt KCols = 6;
+	static const TUint32 KCol[KCols] = { 0x808080, 0xff0000, 0x00ff00, 0x0000ff, 0x204080, 0xffffff };
+	static const char* const KColName[KCols] = { "grey", "red", "green", "blue", "204080", "white" };
+	TUint32 dma[KCols][3], vig[KCols][3], a[3], b[3];
+	TNeoDisplayHwPlane p[2];
+	p[0] = s.iPl[0];
+	SetPlane(p[1], full, W, EFalse, 0, 0, W, H, 0, 0, 255);
+	TInt ok = 0, tests = 0;
+	for (TInt c = 0; r == KErrNone && c < KCols; ++c)
+		{
+		Fill(full, N, 0xff000000 | KCol[c]);
+		Fill(s.iRef, N, 0xff000000 | KCol[c]);
+		if ((r = Shot(p, 2, dma[c], aHoldS)) == KErrNone)
+			r = Shot(&s.iOne, 1, vig[c], 0);
+		}
+	for (TInt c = 0; r == KErrNone && c < KCols; ++c)
+		{
+		TInt k = -1;
+		for (TInt j = 0; j < KCols && k < 0; ++j)
+			if (Same(dma[c], vig[j]))
+				k = j;
+		ok += k == c, ++tests;
+		A64Mon_Say("dpu colors full %s %06x: dma2 %08x/%08x h%x, vig0 %08x/%08x: %s; = vig0 #%d", KColName[c], KCol[c],
+			dma[c][0], dma[c][1], dma[c][2], vig[c][0], vig[c][1], k == c ? "MATCH" : "DIFFER", k);
+		}
+	// 2: the background through DMA2 (full screen, stage 2) vs through VIG0
+	p[1] = s.iPl[0];
+	if (r == KErrNone && (r = Shot(p, 2, a, 0)) == KErrNone && (r = Shot(s.iPl, 1, b, 0)) == KErrNone)
+		{
+		ok += Same(a, b), ++tests;
+		A64Mon_Say("dpu colors background on dma2 %08x/%08x h%x vs on vig0 %08x/%08x: %s", a[0], a[1], a[2], b[0], b[1],
+			Same(a, b) ? "MATCH" : "DIFFER");
+		}
+	// 3: a 360x360 grey card at 100,100 over black (VIG0 shows the black full buffer)
+	const TInt KX = 100, KY = 100, KS = Min(Min(W / 3, H / 6), Min(s.iBw[0], s.iBh[0]) - 4);
+	Fill(full, N, 0xff000000);
+	Fill(s.iB[0], s.iBw[0] * s.iBh[0], 0xff808080);
+	TNeoDisplayHwPlane q[2];
+	SetPlane(q[0], full, W, EFalse, 0, 0, W, H, 0, 0, 255);
+	SetPlane(q[1], s.iB[0], s.iBw[0], EFalse, 0, 0, KS, KS, KX, KY, 255);
+	TUint32 black[3] = { 0, 0, 0 };
+	if (r == KErrNone && (r = Shot(q, 2, a, aHoldS)) == KErrNone)
+		r = Shot(q, 1, black, 0);
+	TInt mdx = 99, mdy = 99, mdw = 99, mdh = 99, tries = 0;
+	TNeoDisplayHwPlane t[2] = { q[0], q[1] };
+	for (TInt d = 0; r == KErrNone && d < 50 && mdx == 99 && mdw == 99; ++d)
+		{
+		TInt u = d % 25 / 5 - 2, v = d % 5 - 2;					// d < 25: moved by (u, v); else resized by (u, v)
+		t[1] = q[1];
+		if (d < 25)
+			t[1].iX += u, t[1].iY += v;
+		else
+			t[1].iSrc.iWidth += u, t[1].iSrc.iHeight += v;
+		Reference(s, t, 2, 0);
+		if ((r = Shot(&s.iOne, 1, b, 0)) != KErrNone)
+			break;
+		++tries;
+		if (Same(a, b))
+			{
+			if (d < 25)
+				mdx = u, mdy = v;
+			else
+				mdw = u, mdh = v;
+			}
+		}
+	if (r == KErrNone)
+		{
+		ok += mdx == 0 && mdy == 0, ++tests;
+		A64Mon_Say("dpu colors card %dx%d at %d,%d over black (black alone %08x): dma2 %08x/%08x h%x; matches the cpu's"
+			" moved by %d,%d, resized by %d,%d (99: none of %d)", KS, KS, KX, KY, black[0], a[0], a[1], a[2], mdx, mdy,
+			mdw, mdh, tries);
+		}
+	// 4: the registers with a DMA2 plane staged
+	if (r == KErrNone && (r = NeoDisplayHw_Commit(q, 2)) == KErrNone)
+		NeoDisplayHw_Option(KNeoDisplayOptDump, 0);
+	TInt rr = SceneClose(s, ETrue);
+	NKern::ThreadEnterCS();
+	if (rr == KErrNone)
+		FreeTestBuf(full);
+	NKern::ThreadLeaveCS();
+	A64Mon_Say("dpu planetest colors: %d/%d match (%d); boot framebuffer back: %d", ok, tests, r, rr);
+	}
+
 void NeoDisplay_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	{
 	if (aArgc < 2)
@@ -935,18 +1051,20 @@ void NeoDisplay_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		PresentTest(aArgc >= 3 && aNum[2] > 0 && aNum[2] <= 3600 ? (TInt)aNum[2] : 120);
 	else if (Eq(aArg[1], "planetest"))
 		{
-		TInt hold = 0;										// planetest [kick] [steps] [secs]: secs (<= 30) shows each
-		TBool steps = EFalse;								// picture longer
+		TInt hold = 0;										// planetest [kick] [steps|colors] [secs]: secs (<= 30) shows each
+		TBool steps = EFalse, colors = EFalse;				// picture longer
 		for (TInt i = 2; i < aArgc; ++i)
 			if (aArg[i].Length() && aArg[i][0] >= '0' && aArg[i][0] <= '9' && aNum[i] <= 30)
 				hold = (TInt)aNum[i];
 			else
-				steps |= Eq(aArg[i], "steps");
-		if (steps)
+				steps |= Eq(aArg[i], "steps"), colors |= Eq(aArg[i], "colors");
+		if (colors)
+			PlaneColors(hold);
+		else if (steps)
 			PlaneSteps(hold);
 		else
 			PlaneTest(hold);
 		}
 	else
-		A64Mon_Say("dpu [vsynctest | presenttest [n] | planetest [steps] [secs]]");
+		A64Mon_Say("dpu [vsynctest | presenttest [n] | planetest [steps | colors] [secs]]");
 	}

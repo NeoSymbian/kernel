@@ -106,6 +106,7 @@ struct TNeoGpuQueueQuery { TUint64 iData; TUint32 iId; TUint32 iParam; TUint32 i
 
 // DRM_MSM_GEM_SUBMIT. Every pointer is a user address in the caller's process (32 bits, widened to 64). iFlags: the
 // pipe (KNeoGpuPipe3d0) and msm's MSM_SUBMIT_* bits are accepted and ignored except SYNCOBJ_IN/OUT (fence fds: none).
+const TUint32 KNeoGpuSubmitSyncobjIn = 0x08000000, KNeoGpuSubmitSyncobjOut = 0x04000000;	// MSM_SUBMIT_SYNCOBJ_IN/OUT
 const TUint32 KNeoGpuSubmitBoRead = 0x0001, KNeoGpuSubmitBoWrite = 0x0002, KNeoGpuSubmitBoDump = 0x0004;
 struct TNeoGpuSubmitBo { TUint32 iFlags; TUint32 iHandle; TUint64 iPresumed; };
 const TUint32 KNeoGpuCmdBuf = 0x0001, KNeoGpuCmdIbTarget = 0x0002, KNeoGpuCmdCtxRestore = 0x0003;
@@ -122,6 +123,8 @@ struct TNeoGpuWait { TUint32 iFence; TUint32 iPad; TInt64 iTimeoutNs; TUint32 iQ
 // of TNeoGpuSyncobjRef, iSyncobjStride = sizeof(TNeoGpuSyncobjRef)).
 struct TNeoGpuSyncobj { TUint32 iHandle; TUint32 iFlags; };
 struct TNeoGpuSyncobjRef { TUint32 iHandle; TUint32 iFlags; TUint64 iPoint; };
+const TUint32 KNeoGpuSyncobjRefReset = 0x1;					// MSM_SUBMIT_SYNCOBJ_RESET: an in sync object, reset once taken
+const TUint32 KNeoGpuSyncobjQueryLastSubmitted = 0x1;		// DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED (SyncobjArray iFlags)
 struct TNeoGpuSyncobjArray { TUint64 iHandles; TUint64 iPoints; TUint32 iCount; TUint32 iFlags; };
 const TUint32 KNeoGpuWaitAll = 0x1, KNeoGpuWaitForSubmit = 0x2, KNeoGpuWaitAvailable = 0x4;
 struct TNeoGpuSyncobjWait { TUint64 iHandles; TUint64 iPoints; TInt64 iTimeoutNs; TUint32 iCount; TUint32 iFlags;

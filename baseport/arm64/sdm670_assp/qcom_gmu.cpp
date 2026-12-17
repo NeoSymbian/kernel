@@ -639,8 +639,10 @@ static TInt Boot(const TNeoGpuFw& aFw)
 	for (TInt i = 0; i < 3; ++i)
 		Rbbm[i] = R(KRbbm + 4 * i);
 	Step = 4;
-	Kern::Printf("[gmu] gx on: dcvs return %d; rbbm %08x %08x %08x (chip id %08x %s); gx gdscr %08x", DcvsRet, Rbbm[0],
-		Rbbm[1], Rbbm[2], KChipId, Rbbm[0] == KChipId ? "matches" : "differs", (TUint32)R(0x509100c));
+	// GPU +0/+4/+8 answer once GX is on; a6xx has no chip id register there (Mesa a6xx.xml: nothing at 0..2), so the
+	// chip id is the catalog's, as Linux's
+	Kern::Printf("[gmu] gx on: dcvs return %d; gpu +0 %08x %08x %08x (gx answers; chip id %08x from the catalog); gx gdscr "
+		"%08x", DcvsRet, Rbbm[0], Rbbm[1], Rbbm[2], KChipId, (TUint32)R(0x509100c));
 	GovDfc.SetDfcQ(NeoGpu_DfcQ() ? NeoGpu_DfcQ() : Kern::DfcQue0());	// with the watchdog: never beside a recovery
 	GovTimer.OneShot(NKern::TimerTicks(500));
 	return KErrNone;
@@ -856,8 +858,8 @@ void Gpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	Smmu_Ids(1, cr0, i0, i1);
 	A64Mon_Say("adreno smmu: scr0 %08x (was %08x) idr0 %08x idr1 %08x; gmu ctx %d fsr %08x far %08x fsynr %08x", cr0,
 		OldCr0, i0, i1, Ctx, fsr, (TUint32)far, fsynr);
-	A64Mon_Say("gpu: rbbm %08x %08x %08x (chip id %08x), speed bin %d, max %d MHz, %d levels", Rbbm[0], Rbbm[1], Rbbm[2],
-		KChipId, Bin, MaxMhz, GxLevels ? GxLevels - 1 : 0);
+	A64Mon_Say("gpu: +0 %08x %08x %08x (chip id %08x: the catalog's), speed bin %d, max %d MHz, %d levels", Rbbm[0],
+		Rbbm[1], Rbbm[2], KChipId, Bin, MaxMhz, GxLevels ? GxLevels - 1 : 0);
 	Adreno_Status();
 	}
 

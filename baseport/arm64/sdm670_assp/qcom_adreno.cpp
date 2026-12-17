@@ -369,7 +369,7 @@ static TInt Global(const TNeoGpuFw& aFw)
 	if ((r = Smmu_PtNew(GlobalPt, 0)) != KErrNone || (r = Smmu_PtNew(NullPt, KAdrenoVaStart)) != KErrNone)
 		return r;
 	struct { TUint32 iOff, iSize, iFlags; } const maps[] = { { KRing, KRingSize, ESmmuPtReadOnly },
-		{ KMemptrs, 0x1000, 0 }, { KShadow, 0x1000, ESmmuPtPrivileged }, { KIbs, 0x1000, ESmmuPtReadOnly },
+		{ KMemptrs, 0x1000, 0 }, { KShadow, 0x1000, ESmmuPtPrivileged }, { KIbs, KSqe - KIbs, ESmmuPtReadOnly },
 		{ KSqe, KBlkSize - KSqe, ESmmuPtReadOnly } };
 	for (TUint i = 0; r == KErrNone && i < sizeof(maps) / sizeof(maps[0]); ++i)
 		r = Smmu_PtMap(GlobalPt, KGlobalIova + maps[i].iOff, BlkPhys + maps[i].iOff, maps[i].iSize, maps[i].iFlags);
@@ -1199,7 +1199,7 @@ static volatile TUint32 StressOn;
 static TUint32 StressSecs;
 
 // GX6 "gpu stress SECS load [N]": each stress IB also calls an IB2 of 255 CP_MEM_WRITEs N times (default 64, up to
-// 190), CP work for the GMU's busy counter and DCVS to see
+// 190), CP work for the GMU's busy counter and DCVS to see. The IB2 is on the second IB page (Global maps all six).
 const TUint32 KLoadIb2 = 0x400, KLoadWrites = 255, KLoadMaxCalls = 190;	// kernel IB page slots: calls end at 0x3fc
 static TUint32 StressLoad;
 

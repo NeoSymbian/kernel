@@ -550,6 +550,12 @@ TInt NeoGpuHw_Param(TUint32 aParam, TUint64& aValue)
 			}
 		aValue = (TUint64)MaxMhz * 1000000;
 		return KErrNone;
+	case ENeoGpuParamVaStart:									// a process's GPU addresses: qcom_adreno.h's TTBR0 window
+		aValue = KAdrenoVaStart;
+		return KErrNone;
+	case ENeoGpuParamVaSize:
+		aValue = KAdrenoVaSize;
+		return KErrNone;
 		}
 	return KErrNotSupported;
 	}

@@ -489,7 +489,7 @@ TInt NeoDisplayHw_Info(TNeoDisplayHwInfo& aInfo)
 	if (Pipeline() != KErrNone || R(KVig0 + ESrcSize) != ((TUint32)KH << 16 | KW))
 		return KErrNotReady;									// not ABL's pipeline: nothing to drive
 	aInfo.iWidth = KW, aInfo.iHeight = KH, aInfo.iRefreshMilliHz = 60000;
-	aInfo.iCaps = KNeoDisplayCapVsyncIrq | KNeoDisplayCapScanout;
+	aInfo.iCaps = KNeoDisplayCapVsyncIrq | KNeoDisplayCapScanout | KNeoDisplayCapPlanes;
 	return KErrNone;
 	}
 
@@ -522,13 +522,17 @@ void NeoDisplayHw_Present(TPhysAddr aPhys, TLinAddr, TUint32 aStride, const TNeo
 	Driven = ETrue;
 	}
 
+static TUint32 UnstackPlanes();
+
 TInt NeoDisplayHw_Restore()									// the splash back; KErrNone once it latched
 	{
 	if (!Driven)
 		return KErrNone;
+	TUint32 mask = UnstackPlanes();								// DP4: ABL's mixer back if the channel stacked planes
 	NeoDisplayHw_Present(KSplash, 0, KStride, TNeoDisplayRect());
+	Ctl(0, EFlush) = mask | KFlushVig0;
 	TUint32 t0 = NKern::TickCount();
-	while (Ctl(0, EFlush) & KFlushVig0)
+	while (Ctl(0, EFlush) & (mask | KFlushVig0))
 		{
 		if (NKern::TickCount() - t0 > (TUint32)NKern::TimerTicks(100))
 			return KErrTimedOut;
@@ -650,6 +654,61 @@ static TBool Valid(const TNeoDisplayHwPlane& aP, TInt aIndex)
 	return aIndex || (s.iWidth == KW && s.iHeight == KH && aP.iX == 0 && aP.iY == 0);	// VIG0: the whole screen
 	}
 
+static void SaveAbl()											// ABL's mixer, once, before the first stack
+	{
+	if (Abl.iSaved)
+		return;
+	Abl.iLayer = Ctl(0, ELayerLm0), Abl.iExt = Ctl(0, ELayerExtLm0);
+	Abl.iExt2 = Ctl(0, ELayerExt2Lm0), Abl.iExt3 = Ctl(0, ELayerExt3Lm0), Abl.iLmOp = R(KLm0 + ELmOpMode);
+	Abl.iCsc = R(KVigCsc);
+	for (TInt k = 0; k < KPipes; ++k)
+		Abl.iBlend[k][0] = R(KLm0 + KBlend[k]), Abl.iBlend[k][1] = R(KLm0 + KBlend[k] + 4);
+	for (TInt k = 0; k < KVigSavedN; ++k)
+		Abl.iVig[k] = R(KVig0 + KVigSaved[k]);
+	Abl.iSaved = ETrue;
+	}
+
+// flush LM_0, the CTL and only the pipes a stack of aCount planes uses (VIG0 for ABL's setup): a pipe dropped from the
+// mixer never takes its flush bit, which then blocks every later commit (Pixel: FLUSH stuck at the DMA bits)
+static TUint32 FlushMask(TInt aCount)
+	{
+	TUint32 mask = 1u << 6 | 1u << 17 | KPipeFlush[EVig0];
+	for (TInt i = 1; i < aCount; ++i)
+		mask |= KPipeFlush[Order[i]];
+	return mask;
+	}
+
+// DP4: the LDD's stack, armed for the next autorefresh frame like a Present (no wait: NeoDisplay_Frame reports the
+// latch by VIG0's flush bit, which every stack sets). The LDD allows one in flight, so no flush is pending here
+TInt NeoDisplayHw_Planes(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
+	{
+	if (Pipeline() != KErrNone)
+		return KErrNotReady;
+	if (aCount < 1 || aCount > KPipes)
+		return KErrArgument;
+	for (TInt i = 0; i < aCount; ++i)
+		if (!Valid(aPlanes[i], i))
+			return KErrArgument;
+	SaveAbl();
+	SCommit c = { aPlanes, aCount };
+	ProgramPlanes(&c);
+	Ctl(0, EFlush) = FlushMask(aCount);
+	Driven = ETrue;
+	return KErrNone;
+	}
+
+// the channel is going: ABL's mixer, CTL layers and VIG0 back (Restore then points VIG0 at the splash and flushes
+// the mask returned); 0 if the channel never stacked planes
+static TUint32 UnstackPlanes()
+	{
+	if (!Abl.iSaved)
+		return 0;
+	SCommit c = { NULL, 0 };
+	ProgramPlanes(&c);
+	Abl.iSaved = EFalse;
+	return FlushMask(0);
+	}
+
 TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	{
 	if (Pipeline() != KErrNone || IrqUsers || Driven)			// not ABL's pipeline, or the LDD's channel drives it
@@ -662,22 +721,8 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	SFlip f = { 0, 0, 0, 0 };
 	if ((Ctl(0, EFlush) & KFlushPlanes) && WaitLatch(KFlushPlanes, f) != KErrNone)	// an earlier flush still pending
 		return KErrTimedOut;
-	if (!Abl.iSaved)
-		{
-		Abl.iLayer = Ctl(0, ELayerLm0), Abl.iExt = Ctl(0, ELayerExtLm0);
-		Abl.iExt2 = Ctl(0, ELayerExt2Lm0), Abl.iExt3 = Ctl(0, ELayerExt3Lm0), Abl.iLmOp = R(KLm0 + ELmOpMode);
-		Abl.iCsc = R(KVigCsc);
-		for (TInt k = 0; k < KPipes; ++k)
-			Abl.iBlend[k][0] = R(KLm0 + KBlend[k]), Abl.iBlend[k][1] = R(KLm0 + KBlend[k] + 4);
-		for (TInt k = 0; k < KVigSavedN; ++k)
-			Abl.iVig[k] = R(KVig0 + KVigSaved[k]);
-		Abl.iSaved = ETrue;
-		}
-	// flush LM_0, the CTL and only the pipes this commit stages (VIG0 for ABL's setup): a pipe dropped from the mixer
-	// never takes its flush bit, which then blocks every later commit (Pixel: FLUSH stuck at the DMA bits)
-	TUint32 mask = 1u << 6 | 1u << 17 | KPipeFlush[EVig0];
-	for (TInt i = 1; i < aCount; ++i)
-		mask |= KPipeFlush[Order[i]];
+	SaveAbl();
+	TUint32 mask = FlushMask(aCount);
 	R(KTop + EIntrClear) = KUnderrun;							// Signature reports an underrun since this commit
 	SCommit c = { aPlanes, aCount };
 	TInt r = Latch(ProgramPlanes, &c, CommitKick, mask, f);

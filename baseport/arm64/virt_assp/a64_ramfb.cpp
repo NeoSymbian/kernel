@@ -140,7 +140,8 @@ TInt NeoDisplayHw_Info(TNeoDisplayHwInfo& aInfo)
 	{
 	if (!A64_FbLinear())
 		return KErrNotReady;
-	aInfo.iWidth = A64_FbWidth, aInfo.iHeight = A64_FbHeight, aInfo.iRefreshMilliHz = 60000, aInfo.iCaps = 0;
+	aInfo.iWidth = A64_FbWidth, aInfo.iHeight = A64_FbHeight, aInfo.iRefreshMilliHz = 60000;
+	aInfo.iCaps = KNeoDisplayCapPlanes;
 	return KErrNone;
 	}
 
@@ -206,4 +207,10 @@ TInt NeoDisplayHw_Signature(TUint32* aSig)						// FNV-1a over the visible pixel
 void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)	// "dpu" on QEMU: the LDD's state and tests
 	{
 	NeoDisplay_Monitor(aArgc, aArg, aNum);
+	}
+
+// DP4: the LDD's stack, composed at once like a Present's copy (the frame timer reports every frame latched)
+TInt NeoDisplayHw_Planes(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
+	{
+	return aCount > 0 ? NeoDisplayHw_Commit(aPlanes, aCount) : KErrArgument;
 	}

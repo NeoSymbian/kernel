@@ -37,6 +37,12 @@ enum TNeoDisplayControl
 	ENeoDisplayPresent,										// TNeoDisplayPresent: in iBuffer, iDamage; out iSerial. KErrNotReady:
 															// the last Present isn't on screen yet
 	ENeoDisplayGetFrame,									// TNeoDisplayFrame (out): the last frame boundary, the serial shown
+	ENeoDisplayCommit,										// DP4, with KNeoDisplayCapPlanes: TNeoDisplayCommit: in iCount, iPlanes;
+															// out iSerial. A plane stack instead of one buffer, shown and
+															// counted like a Present (the same serials; KErrNotReady while the
+															// last Present or Commit isn't on screen). The next Present after
+															// a Commit shows that buffer alone again. KErrArgument: a bad
+															// count, buffer, format, alpha, or a plane off the screen
 	};
 
 // DoRequest(function, status, a1): asynchronous ops, one of each outstanding (a second: KErrInUse). Both complete
@@ -56,6 +62,7 @@ const TUint32 KNeoDisplayFormatXrgb8888 = 0x34325258;		// DRM fourcc 'XR24': 32 
 const TUint32 KNeoDisplayCapVsyncIrq = 0x1;					// frame boundaries come from the display (else a timer: QEMU virt)
 const TUint32 KNeoDisplayCapScanout = 0x2;					// Present scans the buffer out (else the driver copies its damage)
 const TUint32 KNeoDisplayCapImport = 0x4;					// ENeoDisplayBufferImport works
+const TUint32 KNeoDisplayCapPlanes = 0x8;					// ENeoDisplayCommit works (DP4), up to iPlanes planes
 
 struct TNeoDisplayInfo
 	{
@@ -63,7 +70,7 @@ struct TNeoDisplayInfo
 	TUint32 iStride;										// bytes per line of an allocated buffer
 	TUint32 iFormat;										// KNeoDisplayFormatXrgb8888
 	TUint32 iRefreshMilliHz;								// 60000
-	TUint32 iPlanes;										// 1 in v1
+	TUint32 iPlanes;										// 1, or KNeoDisplayMaxPlanes with KNeoDisplayCapPlanes
 	TUint32 iCaps;
 	TUint32 iMaxBuffers;									// KNeoDisplayMaxBuffers
 	};
@@ -97,6 +104,31 @@ struct TNeoDisplayFrame
 	TUint64 iTimeNs;										// when: the generic timer (User::FastCounter's clock) in ns
 	TUint32 iSerial;										// in: NotifyPresented's serial; out: the serial on screen (0: none)
 	TUint32 iPad;
+	};
+
+// DP4: planes. A commit replaces the whole stack, bottom plane first. No scaling: a plane shows its crop 1:1 at
+// (iX, iY), inside the screen. Plane 0 covers the whole screen (crop = the screen's size, at 0, 0; bonito: VIG0, the
+// others go to the DMA pipes). Opaque formats blend by the plane alpha; ARGB by its pixels' alpha too.
+const TInt KNeoDisplayMaxPlanes = 4;
+const TUint32 KNeoDisplayFormatArgb8888 = 0x34325241;		// DRM fourcc 'AR24': B G R A in memory
+const TUint32 KNeoDisplayPlanePremultiplied = 0x1;			// iFlags: ARGB colours already multiplied by their alpha
+const TUint32 KNeoDisplayPlaneClean = 0x2;					// iFlags: the CPU wrote the crop since this buffer was last shown:
+															// clean it from the caches first (as a Present's damage)
+struct TNeoDisplayPlane
+	{
+	TUint32 iBuffer;										// a buffer id
+	TUint32 iFormat;										// KNeoDisplayFormatXrgb8888 or KNeoDisplayFormatArgb8888
+	TNeoDisplayRect iSrc;									// the crop, in buffer pixels (no "whole buffer" shorthand)
+	TInt32 iX, iY;											// where the crop's top left goes on the screen
+	TUint32 iAlpha;											// plane alpha, 0..255
+	TUint32 iFlags;
+	};
+
+struct TNeoDisplayCommit
+	{
+	TUint32 iCount;											// 1 .. KNeoDisplayMaxPlanes
+	TUint32 iSerial;										// out, as TNeoDisplayPresent's
+	TNeoDisplayPlane iPlanes[KNeoDisplayMaxPlanes];
 	};
 
 #endif

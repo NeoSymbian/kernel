@@ -19,9 +19,7 @@ TInt NeoDisplayHw_Restore();
 
 // DP3: planes. A commit replaces the whole plane stack, bottom plane first, and is on screen when it returns KErrNone.
 // No scaling: a plane shows its crop 1:1 at (iX, iY). Kernel-side only for now; the uAPI's plane list comes with DP4.
-const TInt KNeoDisplayHwMaxPlanes = 4;
-const TUint32 KNeoDisplayFormatArgb8888 = 0x34325241;		// DRM fourcc 'AR24': B G R A in memory
-const TUint32 KNeoDisplayPlanePremultiplied = 0x1;			// iFlags: ARGB colours already multiplied by their alpha
+const TInt KNeoDisplayHwMaxPlanes = KNeoDisplayMaxPlanes;	// formats and flags: neo_display.h
 struct TNeoDisplayHwPlane
 	{
 	TPhysAddr iPhys;										// the buffer's first pixel (the display reads it)
@@ -36,6 +34,10 @@ struct TNeoDisplayHwPlane
 // thread context, the caller owns the screen (not while the LDD's channel is open); aCount 0: the boot framebuffer
 // back as the board found it. KErrArgument: a plane off the screen or a bad format
 TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
+// DP4, the LDD's channel (thread context, its lock held): arm this stack for the next frame boundary, as Present arms
+// a buffer (NeoDisplay_Frame's aLatched says when it is on screen). The board sets KNeoDisplayCapPlanes in its Info
+// when it has this. KErrArgument: a plane the board can't show; KErrNotReady: not its pipeline
+TInt NeoDisplayHw_Planes(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
 // thread context: what the screen shows now, as three words: [0] and [1] the picture twice (bonito: LM_0's MISR CRC
 // over two frames; virt: a hash of the framebuffer), equal pictures give equal words; [2] health since the last commit
 // (bonito: bit 0 an INTF_1 underrun, bits 1/2 VBIF pending/source errors, bit 3 the MISR not done; virt: 0)

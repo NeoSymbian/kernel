@@ -43,9 +43,9 @@ static TUint64 Ns(TUint64 aTs)
 void NeoDisplay_Frame(TUint64 aTimestamp, TBool aLatched)
 	{
 	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
-	if (Test.iOn && Frames)
+	if (Test.iOn && Test.iLast)								// intervals between frames seen during the test only
 		{
-		TUint64 d = aTimestamp - FrameTs;
+		TUint64 d = aTimestamp - Test.iLast;
 		Test.iMin = Test.iN ? Min(Test.iMin, d) : d;
 		Test.iMax = Max(Test.iMax, d);
 		Test.iSum += d;
@@ -53,6 +53,8 @@ void NeoDisplay_Frame(TUint64 aTimestamp, TBool aLatched)
 		Test.iOff += us < 16200 || us > 17200;				// 60 Hz is 16667 us
 		++Test.iN;
 		}
+	if (Test.iOn)
+		Test.iLast = aTimestamp;
 	++Frames;
 	FrameTs = aTimestamp;
 	if (aLatched && Pending)

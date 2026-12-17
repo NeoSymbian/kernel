@@ -813,10 +813,11 @@ static void Recover()											// the watchdog, PwrLock held
 	R(ESqeCntl) = 3;											// the SQE halted first
 	TBool drained = BusHalt(ETrue);
 	R(ERbbmSwReset) = 1;										// the GX core blocks: asserted >= 100 us
-	(void)R(ERbbmSwReset);
+	TUint32 posted = R(ERbbmSwReset);							// read back (a "(void)R()" reads nothing in C++)
 	Kern::NanoWait(101000);
 	R(ERbbmSwReset) = 0;
-	(void)R(ERbbmSwReset);
+	posted |= R(ERbbmSwReset);
+	(void)posted;
 	Kern::NanoWait(1000);
 	Gmu_SptpracOn();
 	NKern::FMWait(&RingLock);

@@ -25,7 +25,8 @@ enum TNeoGpuControl
 	ENeoGpuGemCpuFini,										// DRM_MSM_GEM_CPU_FINI: a1 = handle (cleans the CPU's writes)
 	ENeoGpuGemMadvise,										// DRM_MSM_GEM_MADVISE: TNeoGpuMadvise (no purging in v1: retained = 1)
 	ENeoGpuGemExport,										// prime export: TNeoGpuShare (handle -> chunk handle in this process)
-	ENeoGpuGemImport,										// prime import: TNeoGpuShare (chunk handle -> handle)
+	ENeoGpuGemImport,										// prime import: TNeoGpuShare (chunk handle -> handle); GL3: also
+															// another driver's contiguous shared chunk (d_display)
 	ENeoGpuQueueNew,										// DRM_MSM_SUBMITQUEUE_NEW: TNeoGpuQueue
 	ENeoGpuQueueClose,										// DRM_MSM_SUBMITQUEUE_CLOSE: a1 = queue id (by value)
 	ENeoGpuQueueQuery,										// DRM_MSM_SUBMITQUEUE_QUERY: TNeoGpuQueueQuery (faults)

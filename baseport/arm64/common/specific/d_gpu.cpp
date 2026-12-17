@@ -800,8 +800,27 @@ static TInt GemImport(SCtx* aC, DChunk* aChunk, TUint32& aHandle)
 	SBo* b = Bos;
 	while (b && b->iChunk != aChunk)
 		b = b->iNext;
-	if (!b)
-		return KErrArgument;								// not a NeoGpu buffer
+	TBool foreign = !b;
+	if (foreign)
+		{
+		// GL3: another driver's physically contiguous shared chunk (d_display's buffers, protocol 1.26's app buffers)
+		// becomes a buffer too, so a GPU can draw into what the display scans out. It holds its own chunk reference;
+		// the CPU's caches over it are its owners' (the GPU writes memory: no CPU writes may be pending there).
+		TLinAddr kern = 0;
+		TUint32 attr = 0, phys = 0, size = (TUint32)aChunk->Size();
+		if (!size || (size & 0xfff) || size > KMaxBoSize
+			|| Kern::ChunkPhysicalAddress(aChunk, 0, size, kern, attr, phys) != KErrNone)
+			return KErrArgument;							// not a buffer the GPU can map (empty or scattered)
+		if (aChunk->Open() != KErrNone)
+			return KErrArgument;
+		b = (SBo*)Kern::AllocZ(sizeof(SBo));
+		if (!b)
+			{
+			Kern::ChunkClose(aChunk);
+			return KErrNoMemory;
+			}
+		b->iChunk = aChunk, b->iKern = kern, b->iPhys = phys, b->iSize = size, b->iFlags = KNeoGpuBoWc;
+		}
 	for (SMap* m = aC->iMaps; m; m = m->iNext)
 		if (m->iBo == b && m->iHandle)
 			{
@@ -814,8 +833,18 @@ static TInt GemImport(SCtx* aC, DChunk* aChunk, TUint32& aHandle)
 	if (h < 0)
 		{
 		if (m)
-			MapUnref(aC, m);
+			MapUnref(aC, m);								// a new foreign buffer goes with its only map
+		else if (foreign)
+			{
+			Kern::ChunkClose(b->iChunk);
+			Kern::Free(b);
+			}
 		return h;
+		}
+	if (foreign)
+		{
+		b->iNext = Bos;										// found by chunk from now on, freed with its last map
+		Bos = b;
 		}
 	m->iHandle = aHandle = h;
 	return KErrNone;

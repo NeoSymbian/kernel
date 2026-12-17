@@ -109,7 +109,7 @@ const TUint64 KGlobal = 1ull << 48;
 const TUint32 KGlobalIova = 0x01000000;						// 16 MB up, as Linux's max(16 MB, aperture)
 const TUint32 KRing = 0x0000, KRingSize = 0x8000, KMemptrs = 0x8000, KShadow = 0x9000, KIbs = 0xa000, KSqe = 0x10000,
 	KBlkSize = 0x20000;
-enum { EMemFence = 0, EMemTtbr0 = 2, EMemTtbr0Seq = 4, EMemHang = 8, EMemCheck = 9 };	// memptrs words (8, 9: tests)
+enum { EMemFence = 0, EMemTtbr0 = 2, EMemTtbr0Seq = 4, EMemHang = 8, EMemCheck = 9, EMemLoad = 10 };	// memptrs words (8+: tests)
 const TUint32 KRingDw = KRingSize / 4;
 const TInt KSmmuUnit = 1, KGpuCb = 0;						// the Adreno SMMU; bank 0, which CP_SMMU_TABLE_UPDATE names
 const TUint32 KZapPas = 13, KZapPhys = 0x97a15000, KZapSize = 0x2000;	// DTB gpu@97a15000 (no-map)
@@ -865,6 +865,16 @@ static TInt WakeLocked()										// PwrLock held, Cp == ECpSlumber
 	return r;
 	}
 
+TInt Adreno_GxOnDo(TInt (*aFn)(TAny*), TAny* aPtr)
+	{
+	if (!PwrLock)
+		return KErrNotReady;									// no CP yet
+	PwrWait();
+	TInt r = Cp == ECpRunning && !GxOff ? aFn(aPtr) : KErrNotReady;
+	PwrSignal();
+	return r;
+	}
+
 TInt Adreno_Wake()
 	{
 	if (Cp != ECpSlumber)
@@ -1187,6 +1197,31 @@ static void HangTest()
 static volatile TUint32 StressOn;
 static TUint32 StressSecs;
 
+// GX6 "gpu stress SECS load [N]": each stress IB also calls an IB2 of 255 CP_MEM_WRITEs N times (default 64, up to
+// 190), CP work for the GMU's busy counter and DCVS to see
+const TUint32 KLoadIb2 = 0x400, KLoadWrites = 255, KLoadMaxCalls = 190;	// kernel IB page slots: calls end at 0x3fc
+static TUint32 StressLoad;
+
+static void LoadIb2()
+	{
+	for (TUint32 i = 0; i < KLoadWrites; ++i)
+		MemWrite(KLoadIb2 + 4 * i, G(KMemptrs + 4 * EMemLoad), i);
+	}
+
+static TUint32 LoadCalls(TUint32 aAt)							// StressLoad CP_INDIRECT_BUFFERs to the IB2 at slot aAt
+	{
+	const TUint64 ib2 = G(KIbs + 4 * KLoadIb2);
+	volatile TUint32* ib = Ibs() + aAt;
+	for (TUint32 i = 0; i < StressLoad; ++i, ib += 4)
+		{
+		ib[0] = Type7(ECpIndirectBuffer, 3);
+		ib[1] = (TUint32)ib2;
+		ib[2] = (TUint32)(ib2 >> 32);
+		ib[3] = 4 * KLoadWrites;
+		}
+	return 4 * StressLoad;
+	}
+
 static TInt StressThread(TAny*)
 	{
 	SAdrenoAs* as[2] = { NULL, NULL };
@@ -1207,6 +1242,7 @@ static TInt StressThread(TAny*)
 		volatile TUint32* buf = (volatile TUint32*)chunk->LinearAddress() + 0x400 * k;
 		TUint32 v = 0x5e000000 | (n & 0xffffff), f = 0, s = NKern::TickCount();
 		TUint32 dw = MemWrite(KStressIb, KAdrenoVaStart, v);
+		dw += LoadCalls(KStressIb + dw);
 		Barrier();
 		if ((r = Adreno_Wake()) == KErrNone)
 			r = Adreno_Submit(as[k], G(KIbs + 4 * KStressIb), dw, f);
@@ -1261,7 +1297,7 @@ static TInt StressThread(TAny*)
 	return KErrNone;
 	}
 
-static void Stress(TUint32 aSecs)
+static void Stress(TUint32 aSecs, TUint32 aLoad)
 	{
 	if (!Adreno_Running() || !aSecs)
 		{
@@ -1274,6 +1310,9 @@ static void Stress(TUint32 aSecs)
 		return;
 		}
 	StressSecs = aSecs;
+	StressLoad = aLoad > KLoadMaxCalls ? KLoadMaxCalls : aLoad;
+	if (StressLoad)
+		LoadIb2();
 	SThreadCreateInfo info;
 	info.iType = EThreadSupervisor;
 	info.iFunction = StressThread;
@@ -1288,7 +1327,8 @@ static void Stress(TUint32 aSecs)
 		Kern::ThreadResume(*(DThread*)info.iHandle);
 	else
 		StressOn = 0;
-	A64Mon_Say("gpu stress %d s -> %d: progress each minute and the verdict in the log ([adreno] stress)", aSecs, r);
+	A64Mon_Say("gpu stress %d s, load %d -> %d: progress each minute and the verdict in the log ([adreno] stress)", aSecs,
+		StressLoad, r);
 	}
 
 static void IdleCmd(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
@@ -1330,9 +1370,11 @@ void Adreno_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum, const T
 	else if (Eq(aArg[1], "hang"))
 		HangTest();
 	else if (Eq(aArg[1], "stress"))
-		Stress(aArgc >= 3 ? (TUint32)aNum[2] : 0);
+		Stress(aArgc >= 3 ? (TUint32)aNum[2] : 0, aArgc < 4 || !Eq(aArg[3], "load") ? 0 : aArgc >= 5 ? (TUint32)aNum[4] :
+			64);
 	else if (Eq(aArg[1], "idle"))
 		IdleCmd(aArgc, aArg, aNum);
 	else
-		A64Mon_Say("gpu [cp [secvid] | selftest [cpu] | hang | stress SECS | idle [on [MS] | off]]");
+		A64Mon_Say("gpu [cp [secvid] | selftest [cpu] | hang | stress SECS [load [N]] | idle [on [MS] | off] | freq | "
+			"dcvs [on | off | fix N | bw on|off]]");
 	}

@@ -97,6 +97,7 @@ const TUint64 KVaStart = 0x1000000, KVaSize = 0xff000000;	// when the board does
 const TUint32 KCacheMask = 0x000f0000;
 const TUint32 KBoFlags = KNeoGpuBoScanout | KNeoGpuBoGpuReadOnly | KCacheMask;
 const TUint32 KSubmitBoFlags = KNeoGpuSubmitBoRead | KNeoGpuSubmitBoWrite | KNeoGpuSubmitBoDump;
+const TUint32 KBoForeign = 0x80000000;						// GX8: an imported chunk the driver didn't make (cached)
 const TUint32 KWaitFlags = KNeoGpuWaitAll | KNeoGpuWaitForSubmit | KNeoGpuWaitAvailable;
 
 struct SFence { TUint32 iRefs; TBool iDone; TInt iResult; };
@@ -795,13 +796,73 @@ static TInt GemInfo(SCtx* aC, TNeoGpuGemInfo& aI)
 	return KErrArgument;
 	}
 
+// GX8: clean (or clean + invalidate) rows of a buffer's kernel mapping to the point of coherency, one DSB at the end
+static void DcRows(TLinAddr aBase, TUint32 aStride, TUint32 aBytes, TUint32 aRows, TBool aInvalidate)
+	{
+	TUint64 ctr;
+	__asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+	const TLinAddr line = 4u << ((ctr >> 16) & 0xf);		// DminLine
+	if (aBytes == aStride)									// whole rows: one range
+		aBytes *= aRows, aRows = 1;
+	for (TUint32 y = 0; y < aRows; ++y)
+		{
+		TLinAddr a = (aBase + y * aStride) & ~(line - 1), end = aBase + y * aStride + aBytes;
+		for (; a < end; a += line)
+			{
+			if (aInvalidate)
+				__asm__ __volatile__("dc civac, %0" :: "r"((TUint64)a) : "memory");
+			else
+				__asm__ __volatile__("dc cvac, %0" :: "r"((TUint64)a) : "memory");
+			}
+		}
+	__asm__ __volatile__("dsb sy" ::: "memory");
+	}
+
+static void BoSync(const SBo* aB, TUint32 aOffset, TUint32 aStride, TUint32 aBytes, TUint32 aRows, TBool aInvalidate)
+	{
+	if ((aB->iFlags & KBoForeign) && aBytes && aRows)		// GEM_NEW buffers are write-combined
+		DcRows(aB->iKern + aOffset, aStride, aBytes, aRows, aInvalidate);
+	}
+
+// GX8: a contiguous shared chunk the driver didn't make (a NeoDisplay buffer), as a cached buffer of its own
+static TInt ForeignBo(DChunk* aChunk, SBo*& aB)
+	{
+	TLinAddr kern = 0;
+	TUint32 attr = 0, phys = 0, size = (TUint32)aChunk->MaxSize();
+	if (!size || size > KMaxBoSize || (size & 0xfff))
+		return KErrArgument;
+	TInt r = Kern::ChunkPhysicalAddress(aChunk, 0, size, kern, attr, phys);
+	if (r != KErrNone)
+		return r > 0 ? KErrNotSupported : r;				// 1: not contiguous
+	SBo* b = (SBo*)Kern::AllocZ(sizeof(SBo));
+	if (!b)
+		return KErrNoMemory;
+	if ((r = aChunk->Open()) != KErrNone)					// ours, closed by BoUnref; the owner keeps its own
+		{
+		Kern::Free(b);
+		return r;
+		}
+	b->iChunk = aChunk, b->iKern = kern, b->iPhys = phys, b->iSize = size;
+	b->iFlags = KNeoGpuBoCached | KBoForeign;
+	b->iNext = Bos;
+	Bos = b;
+	aB = b;
+	return KErrNone;
+	}
+
 static TInt GemImport(SCtx* aC, DChunk* aChunk, TUint32& aHandle)
 	{
 	SBo* b = Bos;
 	while (b && b->iChunk != aChunk)
 		b = b->iNext;
+	TBool made = EFalse;
 	if (!b)
-		return KErrArgument;								// not a NeoGpu buffer
+		{
+		TInt r = ForeignBo(aChunk, b);						// not a NeoGpu buffer: a contiguous chunk, else KErrArgument
+		if (r != KErrNone)
+			return r == KErrNotFound ? KErrArgument : r;
+		made = ETrue;
+		}
 	for (SMap* m = aC->iMaps; m; m = m->iNext)
 		if (m->iBo == b && m->iHandle)
 			{
@@ -814,7 +875,12 @@ static TInt GemImport(SCtx* aC, DChunk* aChunk, TUint32& aHandle)
 	if (h < 0)
 		{
 		if (m)
-			MapUnref(aC, m);
+			MapUnref(aC, m);								// frees a foreign one made here too (its only ref)
+		else if (made)
+			{
+			++b->iRefs;
+			BoUnref(b);
+			}
 		return h;
 		}
 	m->iHandle = aHandle = h;
@@ -1391,16 +1457,41 @@ TInt DNeoGpuChannel::Control(TInt aFn, TAny* a1)
 				Release(&w);
 				}
 			else
-				r = Block(w, p.iTimeoutNs);					// write-combined: no cache maintenance
+				r = Block(w, p.iTimeoutNs);
+			if (r == KErrNone)								// GX8: a cached import, before the CPU reads the GPU's writes
+				BoSync(m->iBo, 0, m->iBo->iSize, m->iBo->iSize, 1, ETrue);
 			}
 		Kern::MutexSignal(*GpuLock);
 		return r;
 		}
 	case ENeoGpuGemCpuFini:
+		{
 		Kern::MutexWait(*GpuLock);
-		r = TableGet(c->iBos, byValue) ? KErrNone : KErrBadHandle;
+		SMap* m = (SMap*)TableGet(c->iBos, byValue);
+		if (m)												// GX8: a cached import, the CPU's writes out for the GPU
+			BoSync(m->iBo, 0, m->iBo->iSize, m->iBo->iSize, 1, EFalse);
+		Kern::MutexSignal(*GpuLock);
+		return m ? KErrNone : KErrBadHandle;
+		}
+	case ENeoGpuGemSync:
+		{
+		TNeoGpuGemSync y;
+		if ((r = Get(a1, &y, sizeof(y))) != KErrNone)
+			return r;
+		if (y.iOp != KNeoGpuSyncClean && y.iOp != KNeoGpuSyncFlush)
+			return KErrArgument;
+		Kern::MutexWait(*GpuLock);
+		SMap* m = (SMap*)TableGet(c->iBos, y.iHandle);
+		r = m ? KErrNone : KErrBadHandle;
+		// rows inside the buffer, 64-bit so nothing wraps
+		TUint64 end = y.iRows ? (TUint64)y.iOffset + (TUint64)(y.iRows - 1) * y.iStride + y.iBytes : 0;
+		if (r == KErrNone && y.iRows && (end > m->iBo->iSize || (y.iRows > 1 && y.iBytes > y.iStride)))
+			r = KErrArgument;
+		if (r == KErrNone)
+			BoSync(m->iBo, y.iOffset, y.iStride, y.iBytes, y.iRows, y.iOp == KNeoGpuSyncFlush);
 		Kern::MutexSignal(*GpuLock);
 		return r;
+		}
 	case ENeoGpuGemMadvise:
 		{
 		TNeoGpuMadvise m;

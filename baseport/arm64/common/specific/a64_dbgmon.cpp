@@ -232,7 +232,7 @@ __attribute__((weak)) void A64RpmhVote(const TDesC8&, TDes8& aOut) { aOut.Copy((
 __attribute__((weak)) void A64Tel_Monitor(TInt, const TPtrC8*, const TUint64*) { Say("telephony: not on this board"); }
 // Venus (qcom_venus.cpp, bonito only)
 __attribute__((weak)) void Venus_Monitor(TInt, const TPtrC8*, const TUint64*) { Say("venus: not on this board"); }
-// the display processor (qcom_dpu.cpp, bonito only: DP1)
+// the display processor (qcom_dpu.cpp on bonito; a64_ramfb.cpp on QEMU virt: the NeoDisplay LDD's tests)
 __attribute__((weak)) void Dpu_Monitor(TInt, const TPtrC8*, const TUint64*) { Say("dpu: not on this board"); }
 __attribute__((weak)) int Spmi_Read(unsigned, unsigned) { return KErrNotSupported; }
 __attribute__((weak)) int Spmi_Write(unsigned, unsigned, unsigned) { return KErrNotSupported; }

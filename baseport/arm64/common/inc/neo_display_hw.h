@@ -17,9 +17,37 @@ void NeoDisplayHw_Present(TPhysAddr aPhys, TLinAddr aKern, TUint32 aStride, cons
 // presented buffer (else the caller must not free it)
 TInt NeoDisplayHw_Restore();
 
+// DP3: planes. A commit replaces the whole plane stack, bottom plane first, and is on screen when it returns KErrNone.
+// No scaling: a plane shows its crop 1:1 at (iX, iY). Kernel-side only for now; the uAPI's plane list comes with DP4.
+const TInt KNeoDisplayHwMaxPlanes = 4;
+const TUint32 KNeoDisplayFormatArgb8888 = 0x34325241;		// DRM fourcc 'AR24': B G R A in memory
+const TUint32 KNeoDisplayPlanePremultiplied = 0x1;			// iFlags: ARGB colours already multiplied by their alpha
+struct TNeoDisplayHwPlane
+	{
+	TPhysAddr iPhys;										// the buffer's first pixel (the display reads it)
+	TLinAddr iKern;											// the same, mapped in the kernel (the CPU composer reads it)
+	TUint32 iStride;										// bytes per line
+	TUint32 iFormat;										// KNeoDisplayFormatXrgb8888 or KNeoDisplayFormatArgb8888
+	TNeoDisplayRect iSrc;									// the crop, in buffer pixels
+	TInt32 iX, iY;											// where the crop's top left goes on the screen
+	TUint32 iAlpha;											// plane alpha, 0..255
+	TUint32 iFlags;
+	};
+// thread context, the caller owns the screen (not while the LDD's channel is open); aCount 0: the boot framebuffer
+// back as the board found it. KErrArgument: a plane off the screen or a bad format
+TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
+// thread context: what the screen shows now, as two words (bonito: LM_0's MISR CRC over two frames + whether it was
+// stable; virt: a hash of the framebuffer, twice). Equal pictures give equal words
+TInt NeoDisplayHw_Signature(TUint32* aSig);
+// the CPU composer (d_display.cpp): aPlanes over black into aDst, 0xff in every alpha byte. aRound: how a blend of
+// colours s over d with alpha a rounds: 0 (s*a + d*(255-a) + 127) / 255, 1 the same truncated, 2 a' = a + (a >> 7)
+// and (s*a' + d*(256-a')) >> 8, 3 the same + 128 before the shift
+void NeoDisplay_Compose(TUint32* aDst, TUint32 aStride, TInt aWidth, TInt aHeight, const TNeoDisplayHwPlane* aPlanes,
+	TInt aCount, TInt aRound);
+
 // from the board, interrupt or thread context: a frame boundary at aTimestamp (NKern::Timestamp), aLatched = the last
 // NeoDisplayHw_Present is the one on screen
 void NeoDisplay_Frame(TUint64 aTimestamp, TBool aLatched);
-// the monitor's "dpu" for the generic part: no argument = the channel's state; vsynctest; presenttest
+// the monitor's "dpu" for the generic part: no argument = the channel's state; vsynctest; presenttest; planetest
 void NeoDisplay_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum);
 #endif

@@ -14,6 +14,8 @@ __attribute__((weak)) TInt NeoDisplayHw_Info(TNeoDisplayHwInfo&) { return KErrNo
 __attribute__((weak)) TInt NeoDisplayHw_Vsync(TBool) { return KErrNotSupported; }
 __attribute__((weak)) void NeoDisplayHw_Present(TPhysAddr, TLinAddr, TUint32, const TNeoDisplayRect&) {}
 __attribute__((weak)) TInt NeoDisplayHw_Restore() { return KErrNone; }
+__attribute__((weak)) TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane*, TInt) { return KErrNotSupported; }
+__attribute__((weak)) TInt NeoDisplayHw_Signature(TUint32*) { return KErrNotSupported; }
 
 struct SBuf { DChunk* iChunk; TLinAddr iKern; TPhysAddr iPhys; TUint32 iStride; TBool iImported; };
 struct SWaiter { TClientDataRequest<TNeoDisplayFrame>* iReq; DThread* iThread; TUint64 iFrame; TUint32 iSerial;
@@ -609,6 +611,215 @@ static void PresentTest(TInt aCount)
 		maxUs, late);
 	}
 
+// ---- DP3: the CPU composer (QEMU virt's planes, and planetest's reference)
+
+static TUint32 Mix(TUint32 aS, TUint32 aD, TUint32 aA, TInt aRound)	// one 8-bit channel, aS over aD with alpha aA
+	{
+	TUint32 a = aA + (aA >> 7);								// 0..256 for the shift variants
+	switch (aRound)
+		{
+	case 1:
+		return (aS * aA + aD * (255 - aA)) / 255;
+	case 2:
+		return (aS * a + aD * (256 - a)) >> 8;
+	case 3:
+		return (aS * a + aD * (256 - a) + 128) >> 8;
+	default:
+		return (aS * aA + aD * (255 - aA) + 127) / 255;
+		}
+	}
+
+// DRM's blend modes: opaque formats blend with the plane alpha, ARGB by coverage (alpha = pixel alpha x plane alpha)
+// or premultiplied (colour x plane alpha + below x (1 - pixel alpha x plane alpha))
+static TUint32 Over(TUint32 aS, TUint32 aD, const TNeoDisplayHwPlane& aP, TInt aRound)
+	{
+	TBool argb = aP.iFormat == KNeoDisplayFormatArgb8888;
+	TUint32 pa = argb ? aS >> 24 : 255, A = aP.iAlpha;
+	TUint32 fa = A == 255 ? pa : Mix(pa, 0, A, aRound);	// the pixel's effective alpha
+	TUint32 out = 0xff000000;
+	if (argb && (aP.iFlags & KNeoDisplayPlanePremultiplied))
+		{
+		for (TInt sh = 0; sh < 24; sh += 8)
+			out |= Min(Mix((aS >> sh) & 0xff, 0, A, aRound) + Mix((aD >> sh) & 0xff, 0, 255 - fa, aRound), 255u) << sh;
+		return out;
+		}
+	if (fa == 255)
+		return aS | 0xff000000;
+	if (fa == 0)
+		return aD | 0xff000000;
+	for (TInt sh = 0; sh < 24; sh += 8)
+		out |= Mix((aS >> sh) & 0xff, (aD >> sh) & 0xff, fa, aRound) << sh;
+	return out;
+	}
+
+void NeoDisplay_Compose(TUint32* aDst, TUint32 aStride, TInt aWidth, TInt aHeight, const TNeoDisplayHwPlane* aPlanes,
+	TInt aCount, TInt aRound)
+	{
+	TUint32 words = aStride / 4;
+	for (TInt y = 0; y < aHeight; ++y)
+		for (TInt x = 0; x < aWidth; ++x)
+			aDst[y * words + x] = 0xff000000;
+	for (TInt i = 0; i < aCount; ++i)
+		{
+		const TNeoDisplayHwPlane& p = aPlanes[i];
+		TInt x0 = Max(p.iX, 0), y0 = Max(p.iY, 0);
+		TInt x1 = Min(p.iX + p.iSrc.iWidth, aWidth), y1 = Min(p.iY + p.iSrc.iHeight, aHeight);
+		for (TInt y = y0; y < y1; ++y)
+			{
+			const TUint32* s = (const TUint32*)(p.iKern + (p.iSrc.iY + y - p.iY) * p.iStride) + (p.iSrc.iX - p.iX);
+			TUint32* d = aDst + y * words;
+			for (TInt x = x0; x < x1; ++x)
+				d[x] = Over(s[x], d[x], p, aRound);
+			}
+		}
+	}
+
+// ---- DP3's planetest: a 4-plane commit against the CPU's picture of it, shown as one plane
+
+struct STestBuf { TPhysAddr iPhys; DPlatChunkHw* iChunk; TUint32* iLin; TUint32 iSize; };
+
+static TInt NewTestBuf(STestBuf& aB, TUint32 aBytes)		// contiguous, cached, kernel only; in a critical section
+	{
+	aB.iSize = Kern::RoundToPageSize(aBytes);
+	TInt r = Epoc::AllocPhysicalRam(aB.iSize, aB.iPhys, 12);
+	if (r == KErrNone && (r = DPlatChunkHw::New(aB.iChunk, aB.iPhys, aB.iSize, EMapAttrSupRw | EMapAttrCachedMax)) != KErrNone)
+		Epoc::FreePhysicalRam(aB.iPhys, aB.iSize);
+	aB.iLin = r == KErrNone ? (TUint32*)aB.iChunk->LinearAddress() : NULL;
+	return r;
+	}
+
+static void FreeTestBuf(STestBuf& aB)
+	{
+	if (!aB.iLin)
+		return;
+	aB.iChunk->Close(NULL);
+	Epoc::FreePhysicalRam(aB.iPhys, aB.iSize);
+	aB.iLin = NULL;
+	}
+
+// a pattern that changes with every pixel's position, so a wrong crop or position changes the picture; ARGB: a
+// 16-pixel checker of alpha 255 and 0 (exact under any rounding)
+static void Pattern(STestBuf& aB, TInt aW, TInt aH, TInt aId, TBool aArgb)
+	{
+	for (TInt y = 0; y < aH; ++y)
+		for (TInt x = 0; x < aW; ++x)
+			{
+			TUint32 r = (x * (aId + 1) + aId * 40) & 0xff, g = (y * 3 + aId * 70) & 0xff, b = ((x ^ y) + aId * 90) & 0xff;
+			TUint32 a = !aArgb || ((x >> 4) + (y >> 4)) & 1 ? 0xff : 0;
+			if ((x & 31) == 0 || (y & 31) == 0)				// a grid line
+				r = g = b = 0xff - aId * 40;
+			aB.iLin[y * aW + x] = a << 24 | r << 16 | g << 8 | b;
+			}
+	Cache::SyncMemoryBeforeDmaWrite((TLinAddr)aB.iLin, aW * aH * 4);	// the display doesn't snoop
+	}
+
+static void SetPlane(TNeoDisplayHwPlane& aP, const STestBuf& aB, TInt aBufW, TBool aArgb, TInt aSx, TInt aSy, TInt aW,
+	TInt aH, TInt aX, TInt aY, TUint32 aAlpha)
+	{
+	aP.iPhys = aB.iPhys, aP.iKern = (TLinAddr)aB.iLin, aP.iStride = aBufW * 4;
+	aP.iFormat = aArgb ? KNeoDisplayFormatArgb8888 : KNeoDisplayFormatXrgb8888;
+	aP.iSrc.iX = aSx, aP.iSrc.iY = aSy, aP.iSrc.iWidth = aW, aP.iSrc.iHeight = aH;
+	aP.iX = aX, aP.iY = aY, aP.iAlpha = aAlpha, aP.iFlags = 0;
+	}
+
+// commit, then read the screen's signature: aSig[0] the picture, aSig[1] the same once more (stable: equal)
+static TInt Shot(const TNeoDisplayHwPlane* aPlanes, TInt aCount, TUint32* aSig, TInt aHoldS)
+	{
+	aSig[0] = aSig[1] = 0;
+	TInt r = NeoDisplayHw_Commit(aPlanes, aCount);
+	if (r == KErrNone && aHoldS)
+		NKern::Sleep(NKern::TimerTicks(aHoldS * 1000));
+	return r == KErrNone ? NeoDisplayHw_Signature(aSig) : r;
+	}
+
+static TBool Same(const TUint32* aA, const TUint32* aB) { return aA[0] == aA[1] && aB[0] == aB[1] && aA[0] == aB[0]; }
+
+// bottom to top: a full-screen background; a cropped opaque card; an ARGB checker with holes (coverage); a cropped
+// card on top with plane alpha aTop. Planes 1-3 overlap; every crop starts inside its buffer
+static void PlaneTest(TInt aHoldS)
+	{
+	Enter();
+	TInt r = TheOwner ? KErrInUse : NeoDisplayHw_Info(Hw);
+	if (r == KErrNone)
+		TheOwner = &Test;
+	Leave();
+	if (r != KErrNone)
+		{
+		A64Mon_Say("dpu planetest: %d (-14: a channel is open)", r);
+		return;
+		}
+	const TInt W = Hw.iWidth, H = Hw.iHeight;
+	const TInt bw[3] = { W / 2, W / 2, W / 3 }, bh[3] = { H / 4, H / 4, H / 6 };
+	STestBuf bg, ref, b[3];
+	memclr(&bg, sizeof(bg)), memclr(&ref, sizeof(ref)), memclr(b, sizeof(b));
+	NKern::ThreadEnterCS();
+	r = NewTestBuf(bg, W * H * 4);
+	if (r == KErrNone)
+		r = NewTestBuf(ref, W * H * 4);
+	for (TInt i = 0; r == KErrNone && i < 3; ++i)
+		r = NewTestBuf(b[i], bw[i] * bh[i] * 4);
+	NKern::ThreadLeaveCS();
+	TUint32 sig4[2] = { 0, 0 }, sigRef[2] = { 0, 0 }, sigCtl[2] = { 0, 0 }, sigBlend[2] = { 0, 0 }, sigV[4][2] = { { 0 } };
+	TInt rr = KErrNone, match = -1;
+	TBool exact = EFalse, control = EFalse;
+	if (r == KErrNone)
+		{
+		TUint32 t0 = NKern::TickCount();
+		Pattern(bg, W, H, 0, EFalse);
+		for (TInt i = 0; i < 3; ++i)
+			Pattern(b[i], bw[i], bh[i], i + 1, i == 1);
+		TNeoDisplayHwPlane pl[KNeoDisplayHwMaxPlanes], one;
+		SetPlane(pl[0], bg, W, EFalse, 0, 0, W, H, 0, 0, 255);
+		SetPlane(pl[1], b[0], bw[0], EFalse, W / 16, H / 32, W / 3, H / 6, W / 10, H / 8, 255);
+		SetPlane(pl[2], b[1], bw[1], ETrue, W / 40, H / 80, W / 2 - W / 20, H / 4 - H / 40, W / 4, H / 5, 255);
+		SetPlane(pl[3], b[2], bw[2], EFalse, W / 24, H / 48, W / 4, H / 8, W / 2, H / 4 + H / 16, 255);
+		SetPlane(one, ref, W, EFalse, 0, 0, W, H, 0, 0, 255);
+		// the exact tier: alpha only 0 or 255, so the picture can't depend on how the display rounds
+		NeoDisplay_Compose(ref.iLin, W * 4, W, H, pl, 4, 0);
+		Cache::SyncMemoryBeforeDmaWrite((TLinAddr)ref.iLin, W * H * 4);
+		TUint32 ms = (NKern::TickCount() - t0) * NKern::TickPeriod() / 1000;
+		if ((r = Shot(pl, 4, sig4, aHoldS)) == KErrNone && (r = Shot(&one, 1, sigRef, aHoldS)) == KErrNone)
+			{
+			exact = Same(sig4, sigRef);
+			pl[1].iSrc.iX += 1;									// the control: a crop one pixel off must show
+			r = Shot(pl, 4, sigCtl, 0);
+			pl[1].iSrc.iX -= 1;
+			control = r == KErrNone && sigCtl[0] != sigRef[0];
+			}
+		A64Mon_Say("dpu planetest: %dx%d, buffers + reference in %d ms; 4 planes %08x/%08x, the cpu's as one plane"
+			" %08x/%08x: %s; a crop 1 px off %08x: %s (%d)", W, H, ms, sig4[0], sig4[1], sigRef[0], sigRef[1],
+			exact ? "MATCH" : "DIFFER", sigCtl[0], control ? "differs" : "SAME (the signature can't see it)", r);
+		// the blend tier: the top card at plane alpha 0x80; which rounding of the cpu's matches the display's
+		pl[3].iAlpha = 0x80;
+		if (r == KErrNone)
+			r = Shot(pl, 4, sigBlend, 0);
+		for (TInt v = 0; r == KErrNone && v < 4; ++v)
+			{
+			NeoDisplay_Compose(ref.iLin, W * 4, W, H, pl, 4, v);
+			Cache::SyncMemoryBeforeDmaWrite((TLinAddr)ref.iLin, W * H * 4);
+			if ((r = Shot(&one, 1, sigV[v], 0)) == KErrNone && match < 0 && Same(sigBlend, sigV[v]))
+				match = v;
+			}
+		A64Mon_Say("dpu planetest blend: 4 planes %08x/%08x; cpu rounding 0..3: %08x %08x %08x %08x; matches %d (%d)",
+			sigBlend[0], sigBlend[1], sigV[0][0], sigV[1][0], sigV[2][0], sigV[3][0], match, r);
+		rr = NeoDisplayHw_Commit(NULL, 0);
+		}
+	NKern::ThreadEnterCS();
+	if (rr == KErrNone)											// else the display may still read them: keep them
+		{
+		FreeTestBuf(bg), FreeTestBuf(ref);
+		for (TInt i = 0; i < 3; ++i)
+			FreeTestBuf(b[i]);
+		}
+	NKern::ThreadLeaveCS();
+	Enter();
+	TheOwner = NULL;
+	Leave();
+	A64Mon_Say("dpu planetest: %s (exact tier %s, control %s; %d); boot framebuffer back: %d",
+		r == KErrNone && exact && control ? "PASS" : "FAIL", exact ? "matches" : "differs",
+		control ? "ok" : "bad", r, rr);
+	}
+
 void NeoDisplay_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	{
 	if (aArgc < 2)
@@ -617,6 +828,14 @@ void NeoDisplay_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		VsyncTest();
 	else if (Eq(aArg[1], "presenttest"))
 		PresentTest(aArgc >= 3 && aNum[2] > 0 && aNum[2] <= 3600 ? (TInt)aNum[2] : 120);
+	else if (Eq(aArg[1], "planetest"))
+		{
+		TInt hold = 0;										// planetest [kick] [secs]: secs (<= 30) shows each picture longer
+		for (TInt i = 2; i < aArgc; ++i)
+			if (aArg[i].Length() && aArg[i][0] >= '0' && aArg[i][0] <= '9' && aNum[i] <= 30)
+				hold = (TInt)aNum[i];
+		PlaneTest(hold);
+		}
 	else
-		A64Mon_Say("dpu [vsynctest | presenttest [n]]");
+		A64Mon_Say("dpu [vsynctest | presenttest [n] | planetest [secs]]");
 	}

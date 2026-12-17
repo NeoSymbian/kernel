@@ -11,7 +11,10 @@
 // Linux writes sdm845's as constants; both are logged.
 // GX5: GX off and on again while the GMU runs (Gmu_GxOff/On: the slumber and boot OOBs), for qcom_adreno.cpp's idle
 // collapse and its recovery's GX power cycle.
-// shortcut: polled (the hfi/gmu interrupts, SPI 304/305, stay masked); no DCVS (GX6); the GMU itself is never stopped
+// GX6: DCVS. The perf table (the bin's OPPs) goes to the GMU at boot; a governor on NeoGpu_DfcQ samples the GMU's busy
+// counter every 50 ms and changes level through the legacy DCVS OOB (up at once, down one level after 200 ms); a
+// thermal cap from the GPU's TSENS sensors; the level again after every GX on. "gpu freq", "gpu dcvs".
+// shortcut: polled (the hfi/gmu interrupts, SPI 304/305, stay masked); the GMU itself is never stopped
 // or rebooted (Linux stops it, its RSC and HFI at each suspend and boots it warm again): a hung GMU needs a reboot.
 #include <kernel/kern_priv.h>
 #include <kernel/cache.h>
@@ -20,6 +23,7 @@
 #include "qcom_rpmh.h"
 #include "qcom_smmu.h"
 #include "qcom_gpucc.h"
+#include "qcom_tsens.h"
 #include "neo_gpu.h"
 #include "neo_gpu_hw.h"
 #include "qcom_adreno.h"
@@ -37,7 +41,9 @@ enum {
 	EHfiSfrAddr = 0x507e608, EHfiQtblInfo = 0x507e610, EHfiQtblAddr = 0x507e614, EHfiCtrlInit = 0x507e618,
 	EG2hClr = 0x507e644, EG2hInfo = 0x507e648, EG2hMask = 0x507e64c, EH2gSet = 0x507e650, EGeneral7 = 0x507e730,
 	EAoIntClr = 0x508ec10, EAoIntStatus = 0x508ec14, EAoIntMask = 0x508ec18, EAoFenceCtrl = 0x508ec40,
-	EAhbFenceRange0 = 0x508ec44, EPwrCntEnable = 0x507e100, EGxGdscr = 0x509100c };
+	EAhbFenceRange0 = 0x508ec44, EPwrCntEnable = 0x507e100, EGxGdscr = 0x509100c,
+	EPwrCntXo0 = 0x507e110,										// GX6: POWER_COUNTER_XOCLK_0 L/H, busy XO ticks (19.2 MHz)
+	EGfxPllL = 0x5090004, EGfxPllFrac = 0x5090038, EGfxRcgCfg = 0x5091020 };	// GX6: raw readback, GX on only
 const TUint32 KRscc = 0x508d000;								// the GMU's RSC (GMU base + 0x23000)
 enum { ERsccStatus0 = 0x10, ERsccSeqStart = 0x20, ERsccMatchLo = 0x24, ERsccMatchHi = 0x28, ERsccSlaveId = 0x2c,
 	ERsccHiddenTcs = 0x34, ERsccOverrideStart = 0x400, ERsccSeqMem = 0x600 };
@@ -85,11 +91,12 @@ static TBool Poll(TUint32 aReg, TUint32 aMask, TUint32 aVal, TInt aMicros)	// 10
 	}
 
 // ---- the speed bin and the GPU's levels (DTB opp table, gpu.md section 6)
-struct SOpp { TUint16 iMhz, iLevel; TUint8 iHw; };
-static const SOpp KOpps[] = { { 180, 48, 0xf }, { 267, 64, 0xf }, { 355, 128, 0xf }, { 430, 192, 0xf },
-	{ 504, 256, 0x2 }, { 565, 256, 0xc }, { 650, 320, 0xc }, { 700, 384, 0x4 }, { 750, 384, 0x8 }, { 780, 416, 0x8 } };
+struct SOpp { TUint16 iMhz, iLevel; TUint8 iHw; TUint32 iPeakKBps; };	// + the gfx-mem path's peak (opp-peak-kBps)
+static const SOpp KOpps[] = { { 180, 48, 0xf, 1804000 }, { 267, 64, 0xf, 4068000 }, { 355, 128, 0xf, 6220000 },
+	{ 430, 192, 0xf, 7216000 }, { 504, 256, 0x2, 7216000 }, { 565, 256, 0xc, 7216000 }, { 650, 320, 0xc, 7216000 },
+	{ 700, 384, 0x4, 7216000 }, { 750, 384, 0x8, 7216000 }, { 780, 416, 0x8, 7216000 } };
 const TInt KMaxLevels = 16;
-static TUint32 GxVote[KMaxLevels], GxKhz[KMaxLevels], CxVote[2];
+static TUint32 GxVote[KMaxLevels], GxKhz[KMaxLevels], GxKBps[KMaxLevels], CxVote[2];
 static TInt GxLevels;
 
 static TUint32 SpeedBinHw()										// Linux's fuse -> opp-supported-hw bit
@@ -155,11 +162,13 @@ static TInt Votes()
 	const char* sec = Arc("gmxc.lvl", lvl, n) == KErrNone ? "gmxc.lvl" : "mx.lvl";
 	GxLevels = 0;
 	TInt r = Vote("gfx.lvl", sec, 0, GxVote[GxLevels]);			// level 0: off
-	GxKhz[GxLevels++] = 0;
+	GxKhz[GxLevels] = GxKBps[GxLevels] = 0;
+	++GxLevels;
 	for (TUint i = 0; r == KErrNone && i < sizeof(KOpps) / sizeof(KOpps[0]); ++i)
 		if (KOpps[i].iHw & hw)
 			{
 			r = Vote("gfx.lvl", sec, KOpps[i].iLevel, GxVote[GxLevels]);
+			GxKBps[GxLevels] = KOpps[i].iPeakKBps;
 			GxKhz[GxLevels++] = KOpps[i].iMhz * 1000;
 			MaxMhz = KOpps[i].iMhz;
 			}
@@ -428,6 +437,135 @@ static TInt Oob(TOob aSet)
 
 static void OobClear(TOob aSet) { R(EH2gSet) = 1u << (aSet + 8); }
 
+// ---- GX6: DCVS (Linux a6xx_gmu_set_freq, legacy): DCVS_ACK_OPTION 0, DCVS_PERF_SETTING 3 << 28 | the perf-table
+// index, DCVS_BW_SETTING 0xff (the firmware decides), the DCVS OOB set and cleared, DCVS_RETURN 0 = done; then the
+// CPU's gfx-mem vote for the level (A615: the GMU doesn't scale the bus)
+static TInt Level, Cap, Fixed;									// perf-table indices (0 = off): now, thermal cap, "fix N"
+static TBool Governor = ETrue, BwOn;
+static TInt BwErr = 1;											// 1: never voted
+static TUint32 Changes, DcvsErrs, BusyPct, Throttles;
+
+// shortcut: off by default ("gpu dcvs bw on"): SH0/MC0 carry the whole AP's DDR vote, ours replaces the CPUs' (the IPA
+// lesson, C5b) and ACV can't be expressed; default on once qcom_rpmh.cpp aggregates votes per client.
+static void BwVote(TInt aLevel)
+	{
+	TInt r = Bcm_Vote("SH0", 0, GxKBps[aLevel], 16);			// the BCMs' nodes: qns_llcc 16-byte, ebi 4-byte ports
+	BwErr = r == KErrNone ? Bcm_Vote("MC0", 0, GxKBps[aLevel], 4) : r;
+	}
+
+static TInt SetLevel(TInt aLevel)								// GX on; qcom_adreno.cpp's power lock held, or the boot
+	{
+	R(EDcvsAckOption) = 0;
+	R(EDcvsPerf) = 3u << 28 | aLevel;
+	R(EDcvsBw) = 0xff;
+	TInt r = Oob(EOobDcvs);
+	OobClear(EOobDcvs);
+	DcvsRet = R(EDcvsReturn);
+	if (r == KErrNone && DcvsRet)
+		r = KErrGeneral;
+	if (r != KErrNone)
+		{
+		if (++DcvsErrs <= 4)
+			Kern::Printf("[gmu] dcvs level %d (%d MHz) -> %d, return %d", aLevel, GxKhz[aLevel] / 1000, r, DcvsRet);
+		return r;
+		}
+	Changes += aLevel != Level;
+	Level = aLevel;
+	if (BwOn)
+		BwVote(aLevel);
+	return KErrNone;
+	}
+
+static TUint64 Cntvct()											// the 19.2 MHz always-on counter
+	{
+	TUint64 t;
+	__asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(t));
+	return t;
+	}
+
+static TUint64 BusyTicks()										// GMU power counter 0: GPU busy, in XO ticks (hw init)
+	{
+	TUint32 h, l;
+	do
+		{
+		h = R(EPwrCntXo0 + 4);
+		l = R(EPwrCntXo0);
+		} while (h != R(EPwrCntXo0 + 4));
+	return (TUint64)h << 32 | l;
+	}
+
+// the thermal cap: the bonito DTB's gpu0-thermal and gpu1-thermal zones (TSENS controller 0, sensors 11 and 12),
+// passive trip 95 C with 1 C hysteresis (the same zones); one level per check, as Linux's step_wise governor
+const TInt KTripMilliC = 95000, KHystMilliC = 1000, KGpuSensor = 11;
+static TInt HotMilliC(TInt aTemp[2])
+	{
+	TInt hot = KErrNotFound;
+	for (TInt i = 0; i < 2; ++i)
+		if (A64ThermalRead(0, KGpuSensor + i, aTemp[i]) == KErrNone && (hot == KErrNotFound || aTemp[i] > hot))
+			hot = aTemp[i];
+	return hot;
+	}
+
+static void Thermal()
+	{
+	TInt t[2] = { 0, 0 }, hot = HotMilliC(t), was = Cap;
+	if (hot != KErrNotFound && hot >= KTripMilliC && Cap > 1)
+		--Cap, ++Throttles;
+	else if ((hot == KErrNotFound || hot < KTripMilliC - KHystMilliC) && Cap < GxLevels - 1)
+		++Cap;
+	if (Cap != was)
+		Kern::Printf("[gmu] thermal: gpu %d mC: cap %d MHz", hot, GxKhz[Cap] / 1000);
+	}
+
+// the governor (busy share of the last 50 ms): up at once to the lowest level that would run the load at 70 % busy
+// (the top above 90 %), down one level after 4 samples (200 ms) that want lower; thermal every 500 ms
+const TInt KTickMs = 50, KUpPct = 90, KTargetPct = 70, KDownTicks = 4, KThermalTicks = 10;
+static TUint64 LastBusy, LastT;
+static TInt DownTicks;
+static TUint32 Ticks;
+
+static TInt GovTick(TAny*)										// qcom_adreno.cpp's power lock held, GX on, CP running
+	{
+	TUint64 b = BusyTicks(), t = Cntvct();
+	TBool valid = LastT && t > LastT && b >= LastBusy;			// a counter reset (GX off) gives one invalid sample
+	if (valid)
+		BusyPct = b - LastBusy >= t - LastT ? 100 : (TUint32)((b - LastBusy) * 100 / (t - LastT));
+	LastBusy = b;
+	LastT = t;
+	if (Ticks++ % KThermalTicks == 0)
+		Thermal();
+	TInt want = Fixed ? Fixed : Level;
+	if (!Fixed && Governor && valid)
+		{
+		TUint32 need = (TUint32)((TUint64)GxKhz[Level] * BusyPct / KTargetPct);
+		TInt l = 1;
+		while (l < GxLevels - 1 && GxKhz[l] < need)
+			++l;
+		if (BusyPct >= (TUint32)KUpPct)
+			l = GxLevels - 1;
+		if (l < Level && ++DownTicks >= KDownTicks)
+			want = Level - 1;
+		if (l >= Level)
+			want = l;
+		if (l >= Level || want != Level)
+			DownTicks = 0;
+		}
+	want = want > Cap ? Cap : want < 1 ? 1 : want;
+	return want != Level ? SetLevel(want) : KErrNone;
+	}
+
+static void GovFn(TAny*);
+static TDfc GovDfc(GovFn, NULL, 1);
+static void GovTimerFn(TAny*) { GovDfc.Add(); }
+static NTimer GovTimer(GovTimerFn, NULL);
+static void GovFn(TAny*)
+	{
+	TInt r = Adreno_GxOnDo(GovTick, NULL);
+	if (r == KErrNotReady)
+		LastT = 0;												// GX off or no CP: a new baseline when it runs
+	GovTimer.OneShot(NKern::TimerTicks(r == KErrNotReady ? 500 : KTickMs));
+	}
+
 // Linux a6xx_gmu_resume (legacy, cold) up to GX on, then hw_init's first step (OOB GPU_SET) and an RBBM read
 static TInt Boot(const TNeoGpuFw& aFw)
 	{
@@ -494,19 +632,19 @@ static TInt Boot(const TNeoGpuFw& aFw)
 		return Fail(r, "hfi v1");
 	R(EG2hClr) = ~0u;
 	R(EG2hMask) = ~(1u << 23);									// CM3_FAULT only, as Linux (the line stays off)
-	R(EDcvsAckOption) = 0;										// start at the top level (legacy DCVS)
-	R(EDcvsPerf) = 3u << 28 | (GxLevels - 1);
-	R(EDcvsBw) = 0xff;											// "the firmware decides"
-	r = Oob(EOobDcvs);
-	OobClear(EOobDcvs);
-	DcvsRet = R(EDcvsReturn);
+	Cap = GxLevels - 1;
+	SetLevel(GxLevels - 1);										// start at the top level, as Linux
 	if ((r = Oob(EOobGpu)) != KErrNone)							// keep GX on while the CPU reads it
 		return Fail(r, "oob gpu_set");
 	for (TInt i = 0; i < 3; ++i)
 		Rbbm[i] = R(KRbbm + 4 * i);
 	Step = 4;
-	Kern::Printf("[gmu] gx on: dcvs return %d; rbbm %08x %08x %08x (chip id %08x %s); gx gdscr %08x", DcvsRet, Rbbm[0],
-		Rbbm[1], Rbbm[2], KChipId, Rbbm[0] == KChipId ? "matches" : "differs", (TUint32)R(0x509100c));
+	// GPU +0/+4/+8 answer once GX is on; a6xx has no chip id register there (Mesa a6xx.xml: nothing at 0..2), so the
+	// chip id is the catalog's, as Linux's
+	Kern::Printf("[gmu] gx on: dcvs return %d; gpu +0 %08x %08x %08x (gx answers; chip id %08x from the catalog); gx gdscr "
+		"%08x", DcvsRet, Rbbm[0], Rbbm[1], Rbbm[2], KChipId, (TUint32)R(0x509100c));
+	GovDfc.SetDfcQ(NeoGpu_DfcQ() ? NeoGpu_DfcQ() : Kern::DfcQue0());	// with the watchdog: never beside a recovery
+	GovTimer.OneShot(NKern::TimerTicks(500));
 	return KErrNone;
 	}
 
@@ -554,6 +692,7 @@ TInt Gmu_GxOn()												// as Boot's step 3; qcom_adreno.cpp clears BOOT_SLUM
 	if (r == KErrNone)
 		{
 		Gmu_SptpracOn();
+		SetLevel(Level);										// the level again (Linux a6xx_gmu_set_initial_freq)
 		r = Oob(EOobGpu);										// GX held on again while the CPU uses it
 		}
 	++GxOns;
@@ -615,19 +754,88 @@ TInt NeoGpuHw_Param(TUint32 aParam, TUint64& aValue)
 		aValue = 0x100000;
 		return KErrNone;
 	case ENeoGpuParamTimestamp:									// the 19.2 MHz always-on counter, as the GPU's own
-		{
-		TUint64 t;
-		__asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(t));
-		aValue = t;
+		aValue = Cntvct();
 		return KErrNone;
-		}
+	case ENeoGpuParamCurFreq:									// GX6: the DCVS level's clock
+		if (Step != 4)
+			return KErrNotReady;
+		aValue = (TUint64)GxKhz[Level] * 1000;
+		return KErrNone;
 		}
 	return KErrNotSupported;
 	}
 
 // ---- the monitor's "gpu" (each line < 256 bytes)
+static TBool Eq(const TPtrC8& aWord, const char* aLit)
+	{
+	TInt n = 0;
+	while (aLit[n])
+		++n;
+	return aWord.Length() == n && memcompare(aWord.Ptr(), n, (const TUint8*)aLit, n) == 0;
+	}
+
+static TInt FixLevel(TAny*) { return SetLevel(Fixed > Cap ? Cap : Fixed); }
+static TInt ReadClock(TAny* aOut)								// GX on only: the GX clock's PLL and RCG may sit on GX
+	{
+	TUint32* o = (TUint32*)aOut;
+	o[0] = R(EGfxPllL);
+	o[1] = R(EGfxPllFrac);
+	o[2] = R(EGfxRcgCfg);
+	return KErrNone;
+	}
+
+// "gpu freq", "gpu dcvs [on | off | fix N | bw on|off]"
+static void DcvsMonitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
+	{
+	if (Step != 4)
+		{
+		A64Mon_Say("gpu %S: the GMU is not running (GPUINIT first)", &aArg[1]);
+		return;
+		}
+	if (Eq(aArg[1], "dcvs") && aArgc >= 3)
+		{
+		TInt r = KErrNone;
+		if (Eq(aArg[2], "on"))
+			Governor = ETrue, Fixed = 0;
+		else if (Eq(aArg[2], "off"))
+			Governor = EFalse, Fixed = 0;
+		else if (Eq(aArg[2], "fix") && aArgc >= 4 && aNum[3] >= 1 && aNum[3] < (TUint64)GxLevels)
+			{
+			Fixed = (TInt)aNum[3];
+			r = Adreno_GxOnDo(FixLevel, NULL);					// KErrNotReady: the next governor tick sets it
+			}
+		else if (Eq(aArg[2], "bw") && aArgc >= 4)
+			{
+			BwOn = Eq(aArg[3], "on");
+			if (BwOn)
+				BwVote(Level);
+			}
+		else
+			{
+			A64Mon_Say("gpu dcvs [on | off | fix N (1..%d) | bw on|off]", GxLevels - 1);
+			return;
+			}
+		A64Mon_Say("gpu dcvs %S -> %d", &aArg[2], r);
+		}
+	TInt temp[2] = { 0, 0 }, hot = HotMilliC(temp);
+	TUint32 clk[3] = { 0, 0, 0 };
+	TInt gx = Adreno_GxOnDo(ReadClock, clk);
+	A64Mon_Say("gpu freq: level %d of %d = %d MHz, busy %d%%, dcvs %s, cap %d MHz, top %d MHz (speed bin %d); %d changes, "
+		"%d errors (return %d)", Level, GxLevels - 1, GxKhz[Level] / 1000, BusyPct, Fixed ? "fixed" : Governor ? "on" : "off",
+		GxKhz[Cap] / 1000, MaxMhz, Bin, Changes, DcvsErrs, DcvsRet);
+	A64Mon_Say("gpu freq: levels %d %d %d %d .. %d MHz; gpu temp %d %d mC (max %d, trip %d), %d throttles; bw %s (%d); "
+		"gfx pll L %d frac %04x rcg %08x (%s)", GxKhz[1] / 1000, GxKhz[2] / 1000, GxKhz[3] / 1000, GxKhz[4] / 1000,
+		GxKhz[GxLevels - 1] / 1000, temp[0], temp[1], hot, KTripMilliC, Throttles, BwOn ? "on" : "off", BwErr, clk[0],
+		clk[1] & 0xffff, clk[2], gx == KErrNone ? "gx on" : "not read: gx off or no cp");
+	}
+
 void Gpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	{
+	if (aArgc >= 2 && (Eq(aArg[1], "freq") || Eq(aArg[1], "dcvs")))
+		{
+		DcvsMonitor(aArgc, aArg, aNum);
+		return;
+		}
 	if (aArgc >= 2)
 		{
 		Adreno_Monitor(aArgc, aArg, aNum, KeptFw, Step == 4);	// gpu cp|selftest|hang|stress|idle (qcom_adreno.cpp)
@@ -650,8 +858,8 @@ void Gpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 	Smmu_Ids(1, cr0, i0, i1);
 	A64Mon_Say("adreno smmu: scr0 %08x (was %08x) idr0 %08x idr1 %08x; gmu ctx %d fsr %08x far %08x fsynr %08x", cr0,
 		OldCr0, i0, i1, Ctx, fsr, (TUint32)far, fsynr);
-	A64Mon_Say("gpu: rbbm %08x %08x %08x (chip id %08x), speed bin %d, max %d MHz, %d levels", Rbbm[0], Rbbm[1], Rbbm[2],
-		KChipId, Bin, MaxMhz, GxLevels ? GxLevels - 1 : 0);
+	A64Mon_Say("gpu: +0 %08x %08x %08x (chip id %08x: the catalog's), speed bin %d, max %d MHz, %d levels", Rbbm[0],
+		Rbbm[1], Rbbm[2], KChipId, Bin, MaxMhz, GxLevels ? GxLevels - 1 : 0);
 	Adreno_Status();
 	}
 

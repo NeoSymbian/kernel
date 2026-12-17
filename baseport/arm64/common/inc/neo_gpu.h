@@ -69,6 +69,7 @@ enum TNeoGpuParamId
 	ENeoGpuParamVaStart = 0xe,
 	ENeoGpuParamVaSize = 0xf,
 	ENeoGpuParamUcheTrapBase = 0x14,
+	ENeoGpuParamCurFreq = 0x100,							// NeoSymbian (GX6), not in msm_drm.h: Hz now (the DCVS level)
 	};
 
 struct TNeoGpuParam { TUint32 iPipe; TUint32 iParam; TUint64 iValue; TUint32 iLen; TUint32 iPad; };

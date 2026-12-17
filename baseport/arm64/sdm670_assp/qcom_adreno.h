@@ -17,6 +17,9 @@ const TUint64 KAdrenoVaStart = 0x100000000ull, KAdrenoVaSize = 0x100000000ull;
 TInt Adreno_Init(const TNeoGpuFw& aFw, TBool aSecvid);
 TBool Adreno_Running();										// running, recovering or in slumber: submits will run
 TInt Adreno_Wake();											// GX on again after an idle collapse; KErrNone: running
+// GX6: aFn(aPtr) under the power lock (no recovery, slumber or wake beside it) while the CP runs with GX on; else
+// KErrNotReady. For the GMU's DCVS (qcom_gmu.cpp).
+TInt Adreno_GxOnDo(TInt (*aFn)(TAny*), TAny* aPtr);
 
 struct SAdrenoAs;
 TInt Adreno_AddrSpaceCreate(SAdrenoAs*& aAs);				// an empty TTBR0 table over KAdrenoVaStart + 4 GB

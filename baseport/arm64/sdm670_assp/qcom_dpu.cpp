@@ -510,7 +510,7 @@ TInt NeoDisplayHw_Restore()									// the splash back; KErrNone once it latched
 const TInt KPipes = 4;
 static const TUint32 KPipe[KPipes] = { KVig0, KDma2, KDma1, KDma0 };
 static const TUint32 KPipeFlush[KPipes] = { 1u << 0, 1u << 24, 1u << 12, 1u << 11 };
-const TUint32 KFlushPlanes = 1u << 0 | 1u << 24 | 1u << 12 | 1u << 11 | 1u << 6 | 1u << 17;	// + LM_0, CTL
+const TUint32 KFlushPlanes = 1u << 0 | 1u << 24 | 1u << 12 | 1u << 11 | 1u << 6 | 1u << 17;	// every pipe + LM_0, CTL
 const TUint32 KBorderOut = 1u << 24;							// CTL_LAYER: the border colour (black) under stage 1
 static const TUint16 KBlend[KPipes] = { 0x20, 0x38, 0x50, 0x68 };	// LM_0 stages 1..4: BLEND_OP, +4 CONST_ALPHA
 enum { EFgPixel = 2, EFgMod = 1 << 3, EFgInvMod = 1 << 4, EBgConst = 1 << 8, EBgFgPixel = 2 << 8, EBgInv = 1 << 10,
@@ -624,8 +624,13 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 			Abl.iVig[k] = R(KVig0 + KVigSaved[k]);
 		Abl.iSaved = ETrue;
 		}
+	// flush LM_0, the CTL and only the pipes this commit stages (VIG0 for ABL's setup): a pipe dropped from the mixer
+	// never takes its flush bit, which then blocks every later commit (Pixel: FLUSH stuck at the DMA bits)
+	TUint32 mask = 1u << 6 | 1u << 17 | KPipeFlush[0];
+	for (TInt i = 1; i < aCount; ++i)
+		mask |= KPipeFlush[i];
 	SCommit c = { aPlanes, aCount };
-	TInt r = Latch(ProgramPlanes, &c, CommitKick, KFlushPlanes, f);
+	TInt r = Latch(ProgramPlanes, &c, CommitKick, mask, f);
 	TInt ar = ArOn();											// after a kick (else nothing to do)
 	if (r == KErrNone && ar < 0)
 		r = ar;

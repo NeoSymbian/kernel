@@ -186,10 +186,17 @@ static TInt AllocLocked(DThread* aThread, TNeoDisplayBuffer& aB)
 	{
 	if (aB.iFormat && aB.iFormat != KNeoDisplayFormatXrgb8888)
 		return KErrNotSupported;
+	TUint32 stride = Hw.iWidth * 4;
+	if (aB.iStride)											// GX8: a longer line asked for (the GPU's 2D engine: 64 bytes)
+		{
+		if (aB.iStride < stride || (aB.iStride & 3) || aB.iStride > 0x10000)
+			return KErrArgument;
+		stride = aB.iStride;
+		}
 	TInt id = FreeSlot();
 	if (id < 0)
 		return id;
-	TUint32 stride = Hw.iWidth * 4, size = Kern::RoundToPageSize(stride * Hw.iHeight);
+	TUint32 size = Kern::RoundToPageSize(stride * Hw.iHeight);
 	TChunkCreateInfo info;
 	info.iType = TChunkCreateInfo::ESharedKernelMultiple;
 	info.iMaxSize = size;

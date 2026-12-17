@@ -25,7 +25,9 @@ enum TNeoGpuControl
 	ENeoGpuGemCpuFini,										// DRM_MSM_GEM_CPU_FINI: a1 = handle (cleans the CPU's writes)
 	ENeoGpuGemMadvise,										// DRM_MSM_GEM_MADVISE: TNeoGpuMadvise (no purging in v1: retained = 1)
 	ENeoGpuGemExport,										// prime export: TNeoGpuShare (handle -> chunk handle in this process)
-	ENeoGpuGemImport,										// prime import: TNeoGpuShare (chunk handle -> handle)
+	ENeoGpuGemImport,										// prime import: TNeoGpuShare (chunk handle -> handle); also any
+															// physically contiguous shared chunk, e.g. a NeoDisplay buffer (GX8:
+															// cached, so its user keeps it coherent with ENeoGpuGemSync)
 	ENeoGpuQueueNew,										// DRM_MSM_SUBMITQUEUE_NEW: TNeoGpuQueue
 	ENeoGpuQueueClose,										// DRM_MSM_SUBMITQUEUE_CLOSE: a1 = queue id (by value)
 	ENeoGpuQueueQuery,										// DRM_MSM_SUBMITQUEUE_QUERY: TNeoGpuQueueQuery (faults)
@@ -40,6 +42,7 @@ enum TNeoGpuControl
 	ENeoGpuSyncobjQuery,									// DRM_IOCTL_SYNCOBJ_QUERY: TNeoGpuSyncobjArray (points out)
 	ENeoGpuSyncobjExport,									// a sync object's current fence -> a handle another process can import: TNeoGpuShare
 	ENeoGpuSyncobjImport,									// the reverse: TNeoGpuShare (iHandle = the new sync object)
+	ENeoGpuGemSync,											// NeoSymbian (GX8), not in msm_drm.h: TNeoGpuGemSync (cache maintenance of rows)
 	};
 
 // DoRequest(function, status, a1): asynchronous ops.
@@ -101,6 +104,14 @@ struct TNeoGpuMadvise { TUint32 iHandle; TUint32 iMadv; TUint32 iRetained; TUint
 // Export: in iHandle, out iChunk (a new chunk handle owned by the caller). Import: the reverse; importing a buffer this
 // channel already holds returns its existing handle (drm prime semantics).
 struct TNeoGpuShare { TUint32 iHandle; TInt32 iChunk; };
+
+// GX8: the Adreno doesn't snoop the CPU's caches (its SMMU maps everything normal non-cacheable, qcom_smmu.cpp), so a
+// cached buffer (an imported display buffer) needs maintenance around the GPU's use: CLEAN what the CPU wrote before
+// the GPU reads it; FLUSH (clean + invalidate) what the GPU will write, before the submit (no dirty line may land on
+// it later) and after its fence (no stale line may be read). iRows rows of iBytes from iOffset, iStride apart. Buffers
+// made by GEM_NEW are write-combined: nothing to do. GEM_CPU_PREP / GEM_CPU_FINI do the same for the whole buffer.
+const TUint32 KNeoGpuSyncClean = 1, KNeoGpuSyncFlush = 2;
+struct TNeoGpuGemSync { TUint32 iHandle; TUint32 iOp; TUint32 iOffset; TUint32 iStride; TUint32 iBytes; TUint32 iRows; };
 
 struct TNeoGpuQueue { TUint32 iFlags; TUint32 iPrio; TUint32 iId; TUint32 iPad; };
 struct TNeoGpuQueueQuery { TUint64 iData; TUint32 iId; TUint32 iParam; TUint32 iLen; TUint32 iPad; };

@@ -87,7 +87,8 @@ struct TNeoDisplayBuffer
 	TUint32 iId;											// 0 .. iMaxBuffers - 1
 	TInt32 iChunk;											// a chunk handle in the caller's process (alloc: out, import: in)
 	TUint32 iOffset;										// the first pixel's offset in the chunk (alloc: 0)
-	TUint32 iStride;										// bytes per line, >= width * 4, a multiple of 4
+	TUint32 iStride;										// bytes per line, >= width * 4, a multiple of 4 (alloc: in, 0 =
+															// width * 4; a kernel before GX8 ignores it: read it back)
 	TUint32 iSize;											// bytes the display reads: iStride * height
 	TUint32 iFormat;
 	TUint32 iFlags;											// 0 in v1

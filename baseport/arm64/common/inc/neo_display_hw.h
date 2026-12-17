@@ -30,6 +30,8 @@ struct TNeoDisplayHwPlane
 	TInt32 iX, iY;											// where the crop's top left goes on the screen
 	TUint32 iAlpha;											// plane alpha, 0..255
 	TUint32 iFlags;
+	TPhysAddr iPhysUv;										// DP5, NV12: the Cb Cr plane's first byte (iStride per line)
+	TInt32 iDstWidth, iDstHeight;							// DP5: the size on screen (0, 0: the crop's)
 	};
 // thread context, the caller owns the screen (not while the LDD's channel is open); aCount 0: the boot framebuffer
 // back as the board found it. KErrArgument: a plane off the screen or a bad format

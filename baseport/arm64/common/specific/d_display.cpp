@@ -19,7 +19,10 @@ __attribute__((weak)) TInt NeoDisplayHw_Signature(TUint32*) { return KErrNotSupp
 __attribute__((weak)) TInt NeoDisplayHw_Option(TInt, TInt) { return KErrNotSupported; }
 __attribute__((weak)) TInt NeoDisplayHw_Planes(const TNeoDisplayHwPlane*, TInt) { return KErrNotSupported; }
 
-struct SBuf { DChunk* iChunk; TLinAddr iKern; TPhysAddr iPhys; TUint32 iStride; TBool iImported; };
+// iHeight: lines (DP5; the screen's for a DP4 buffer); iFormat: XRGB or NV12 (its Cb Cr lines follow the Y lines);
+// iWc: write-combined, never cleaned
+struct SBuf { DChunk* iChunk; TLinAddr iKern; TPhysAddr iPhys; TUint32 iStride; TBool iImported; TUint32 iHeight;
+	TUint32 iFormat; TBool iWc; };
 struct SWaiter { TClientDataRequest<TNeoDisplayFrame>* iReq; DThread* iThread; TUint64 iFrame; TUint32 iSerial;
 	TBool iArmed; };
 
@@ -182,30 +185,50 @@ static TInt FreeSlot()
 	}
 
 // a contiguous cached shared chunk; aThread: open a handle in its process (NULL: kernel only, the monitor's test)
+// DP5: a buffer's format, lines and the bytes the display reads; KErrNotSupported / KErrArgument for ones it can't
+static TInt Shape(TNeoDisplayBuffer& aB, TUint32& aBytes)
+	{
+	TUint32 f = aB.iFormat ? aB.iFormat : KNeoDisplayFormatXrgb8888;
+	if (f != KNeoDisplayFormatXrgb8888 && !(f == KNeoDisplayFormatNv12 && (Hw.iCaps & KNeoDisplayCapVideo)))
+		return KErrNotSupported;
+	if (!aB.iHeight)											// DP4: screen-sized, lines at least as wide as the screen
+		{
+		if (f != KNeoDisplayFormatXrgb8888 || (aB.iStride && aB.iStride < Hw.iWidth * 4))
+			return KErrArgument;
+		aB.iHeight = Hw.iHeight;
+		}
+	TUint32 align = f == KNeoDisplayFormatNv12 ? 64 : 4;
+	if (aB.iStride < 4 || (aB.iStride & (align - 1)) || aB.iStride > 0x10000 || aB.iHeight > 0x4000 ||
+		(f == KNeoDisplayFormatNv12 && (aB.iHeight & 1)))
+		return KErrArgument;
+	aB.iFormat = f;
+	aBytes = aB.iStride * aB.iHeight * (f == KNeoDisplayFormatNv12 ? 3 : 2) / 2;
+	return KErrNone;
+	}
+
 static TInt AllocLocked(DThread* aThread, TNeoDisplayBuffer& aB)
 	{
-	if (aB.iFormat && aB.iFormat != KNeoDisplayFormatXrgb8888)
-		return KErrNotSupported;
-	TUint32 stride = Hw.iWidth * 4;
-	if (aB.iStride)											// GX8: a longer line asked for (the GPU's 2D engine: 64 bytes)
-		{
-		if (aB.iStride < stride || (aB.iStride & 3) || aB.iStride > 0x10000)
-			return KErrArgument;
-		stride = aB.iStride;
-		}
+	if (!aB.iStride)
+		aB.iStride = Hw.iWidth * 4;							// GX8: else a longer line (the GPU's 2D engine: 64 bytes)
+	TBool wc = aB.iFlags & KNeoDisplayBufferWc;
+	TUint32 bytes = 0;
+	TInt r = (aB.iFlags & ~KNeoDisplayBufferWc) ? KErrArgument : Shape(aB, bytes);
+	if (r != KErrNone)
+		return r;
+	TUint32 stride = aB.iStride;
 	TInt id = FreeSlot();
 	if (id < 0)
 		return id;
-	TUint32 size = Kern::RoundToPageSize(stride * Hw.iHeight);
+	TUint32 size = Kern::RoundToPageSize(bytes);
 	TChunkCreateInfo info;
 	info.iType = TChunkCreateInfo::ESharedKernelMultiple;
 	info.iMaxSize = size;
-	info.iMapAttr = EMapAttrCachedMax;
+	info.iMapAttr = wc ? EMapAttrBufferedNC : EMapAttrCachedMax;	// DP5: write-combined, as GPU buffers (d_gpu.cpp)
 	info.iOwnsMemory = ETrue;
 	DChunk* chunk = NULL;
 	TLinAddr kern = 0;
 	TUint32 attr = 0, phys = 0;
-	TInt r = Kern::ChunkCreate(info, chunk, kern, attr);
+	r = Kern::ChunkCreate(info, chunk, kern, attr);
 	if (r == KErrNone)
 		r = Kern::ChunkCommitContiguous(chunk, 0, size, phys);
 	if (r == KErrNone)
@@ -221,17 +244,19 @@ static TInt AllocLocked(DThread* aThread, TNeoDisplayBuffer& aB)
 		return h;
 		}
 	Bufs[id].iChunk = chunk, Bufs[id].iKern = kern, Bufs[id].iPhys = phys, Bufs[id].iStride = stride;
-	Bufs[id].iImported = EFalse;
-	aB.iId = id, aB.iChunk = h, aB.iOffset = 0, aB.iStride = stride, aB.iSize = stride * Hw.iHeight;
-	aB.iFormat = KNeoDisplayFormatXrgb8888, aB.iFlags = 0, aB.iPad = 0;
+	Bufs[id].iImported = EFalse, Bufs[id].iHeight = aB.iHeight, Bufs[id].iFormat = aB.iFormat, Bufs[id].iWc = wc;
+	aB.iId = id, aB.iChunk = h, aB.iOffset = 0, aB.iStride = stride, aB.iSize = bytes;
+	aB.iFlags = wc ? KNeoDisplayBufferWc : 0;
 	return KErrNone;
 	}
 
 static TInt ImportLocked(TNeoDisplayBuffer& aB)
 	{
-	if (aB.iFormat && aB.iFormat != KNeoDisplayFormatXrgb8888)
-		return KErrNotSupported;
-	if (aB.iStride < Hw.iWidth * 4 || (aB.iStride & 3) || aB.iStride > 0x10000 || (aB.iOffset & 3))
+	TUint32 size = 0;
+	TInt r = Shape(aB, size);
+	if (r != KErrNone)
+		return r;
+	if (aB.iOffset & 3)
 		return KErrArgument;
 	TInt id = FreeSlot();
 	if (id < 0)
@@ -240,16 +265,17 @@ static TInt ImportLocked(TNeoDisplayBuffer& aB)
 	if (!chunk)
 		return KErrBadHandle;
 	TLinAddr kern = 0;
-	TUint32 attr = 0, phys = 0, size = aB.iStride * Hw.iHeight;
-	TInt r = Kern::ChunkPhysicalAddress(chunk, aB.iOffset, size, kern, attr, phys);
+	TUint32 attr = 0, phys = 0;
+	r = Kern::ChunkPhysicalAddress(chunk, aB.iOffset, size, kern, attr, phys);
 	if (r != KErrNone)											// 1: not contiguous; or not committed / too small
 		{
 		Kern::ChunkClose(chunk);
 		return r > 0 ? KErrNotSupported : r;
 		}
 	Bufs[id].iChunk = chunk, Bufs[id].iKern = kern, Bufs[id].iPhys = phys, Bufs[id].iStride = aB.iStride;
-	Bufs[id].iImported = ETrue;
-	aB.iId = id, aB.iSize = size, aB.iFormat = KNeoDisplayFormatXrgb8888, aB.iFlags = 0, aB.iPad = 0;
+	// shortcut: an imported buffer is always cleaned (its mapping's attributes aren't checked)
+	Bufs[id].iImported = ETrue, Bufs[id].iHeight = aB.iHeight, Bufs[id].iFormat = aB.iFormat, Bufs[id].iWc = EFalse;
+	aB.iId = id, aB.iSize = size, aB.iFlags = 0;
 	return KErrNone;
 	}
 
@@ -269,6 +295,15 @@ static TInt FreeLocked(TUint32 aId)
 
 static void Clean(const SBuf& aB, const TNeoDisplayRect& aD)	// a rectangle inside the buffer
 	{
+	if (aB.iWc)
+		return;
+	if (aB.iFormat == KNeoDisplayFormatNv12)					// DP5: whole lines of Y, then of Cb Cr
+		{
+		TInt y0 = aD.iY & ~1, y1 = aD.iY + aD.iHeight;
+		Cache::SyncMemoryBeforeDmaWrite(aB.iKern + y0 * aB.iStride, (y1 - y0) * aB.iStride);
+		Cache::SyncMemoryBeforeDmaWrite(aB.iKern + (aB.iHeight + y0 / 2) * aB.iStride, ((y1 + 1) / 2 - y0 / 2) * aB.iStride);
+		return;
+		}
 	// whole lines: one range (GX8: with a padded line, the padding is cleaned too)
 	if (aD.iWidth * 4 == (TInt)aB.iStride || (aD.iX == 0 && (TUint32)aD.iWidth == Hw.iWidth))
 		Cache::SyncMemoryBeforeDmaWrite(aB.iKern + aD.iY * aB.iStride, aD.iHeight * aB.iStride);
@@ -289,7 +324,8 @@ static void Armed(TUint32 aBufs, TUint32& aSerial)
 
 static TInt PresentLocked(TUint32 aId, TNeoDisplayRect aD, TUint32& aSerial)
 	{
-	if (aId >= (TUint32)KNeoDisplayMaxBuffers || !Bufs[aId].iChunk)
+	if (aId >= (TUint32)KNeoDisplayMaxBuffers || !Bufs[aId].iChunk || Bufs[aId].iFormat != KNeoDisplayFormatXrgb8888 ||
+		Bufs[aId].iHeight != Hw.iHeight || Bufs[aId].iStride < Hw.iWidth * 4)
 		return KErrArgument;
 	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
 	TBool busy = Pending != 0;
@@ -328,23 +364,36 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 	if (aC.iCount < 1 || aC.iCount > (TUint32)KNeoDisplayMaxPlanes)
 		return KErrArgument;
 	TNeoDisplayHwPlane hw[KNeoDisplayMaxPlanes];
+	memclr(hw, sizeof(hw));
 	TUint32 bufs = 0;
-	TInt w = Hw.iWidth, h = Hw.iHeight;
+	TInt w = Hw.iWidth, h = Hw.iHeight, videos = 0;
+	TBool video = Hw.iCaps & KNeoDisplayCapVideo;
 	for (TUint32 i = 0; i < aC.iCount; ++i)
 		{
 		const TNeoDisplayPlane& p = aC.iPlanes[i];
 		const TNeoDisplayRect& s = p.iSrc;
-		if (p.iBuffer >= (TUint32)KNeoDisplayMaxBuffers || !Bufs[p.iBuffer].iChunk || p.iAlpha > 255 ||
-			(p.iFormat != KNeoDisplayFormatXrgb8888 && p.iFormat != KNeoDisplayFormatArgb8888) ||
-			(p.iFlags & ~KNeoDisplayPlanePremultiplied) ||
-			s.iX < 0 || s.iY < 0 || s.iWidth <= 0 || s.iHeight <= 0 || s.iX + s.iWidth > w || s.iY + s.iHeight > h ||
-			p.iX < 0 || p.iY < 0 || p.iX + s.iWidth > w || p.iY + s.iHeight > h ||
-			(!i && (s.iX || s.iY || s.iWidth != w || s.iHeight != h || p.iX || p.iY)))
-			return KErrArgument;								// every buffer is screen-sized: the crop fits it
+		if (p.iBuffer >= (TUint32)KNeoDisplayMaxBuffers || !Bufs[p.iBuffer].iChunk)
+			return KErrArgument;
 		const SBuf& b = Bufs[p.iBuffer];
+		TBool nv12 = p.iFormat == KNeoDisplayFormatNv12;
+		TInt dw = p.iDstWidth ? p.iDstWidth : s.iWidth, dh = p.iDstHeight ? p.iDstHeight : s.iHeight;
+		TBool vid = nv12 || dw != s.iWidth || dh != s.iHeight;	// DP5: a video plane (VIG1 on bonito)
+		videos += vid;
+		TInt bw = nv12 ? b.iStride : b.iStride / 4;				// the buffer's pixels per line
+		if (p.iAlpha > 255 || (nv12 ? b.iFormat != KNeoDisplayFormatNv12 : b.iFormat != KNeoDisplayFormatXrgb8888 ||
+				(p.iFormat != KNeoDisplayFormatXrgb8888 && p.iFormat != KNeoDisplayFormatArgb8888)) ||
+			(p.iFlags & ~(KNeoDisplayPlanePremultiplied | KNeoDisplayPlaneBt709)) ||
+			s.iX < 0 || s.iY < 0 || s.iWidth <= 0 || s.iHeight <= 0 || s.iX + s.iWidth > bw ||
+			s.iY + s.iHeight > (TInt)b.iHeight || dw <= 0 || dh <= 0 ||
+			p.iX < 0 || p.iY < 0 || p.iX + dw > w || p.iY + dh > h ||
+			(vid && (!video || !i || videos > 1)) || (nv12 && ((s.iX | s.iY | s.iWidth | s.iHeight) & 1)) ||
+			(!i && (s.iX || s.iY || s.iWidth != w || s.iHeight != h || p.iX || p.iY)))
+			return KErrArgument;
 		hw[i].iPhys = b.iPhys, hw[i].iKern = b.iKern, hw[i].iStride = b.iStride, hw[i].iFormat = p.iFormat;
 		hw[i].iSrc = s, hw[i].iX = p.iX, hw[i].iY = p.iY, hw[i].iAlpha = p.iAlpha;
-		hw[i].iFlags = p.iFlags & KNeoDisplayPlanePremultiplied;
+		hw[i].iFlags = p.iFlags & (KNeoDisplayPlanePremultiplied | KNeoDisplayPlaneBt709);
+		hw[i].iPhysUv = nv12 ? b.iPhys + b.iStride * b.iHeight : 0;
+		hw[i].iDstWidth = dw, hw[i].iDstHeight = dh;
 		bufs |= 1u << p.iBuffer;
 		}
 	// DP4 (dp4-miss): cleaned before the busy check, so a caller can clean while the last commit is still in flight
@@ -353,7 +402,9 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 	for (TUint32 i = 0; i < aC.iCount; ++i)
 		{
 		const TNeoDisplayRect& c = aC.iPlanes[i].iClean;
-		TInt x0 = Max(c.iX, 0), y0 = Max(c.iY, 0), x1 = Min(c.iX + c.iWidth, w), y1 = Min(c.iY + c.iHeight, h);
+		const SBuf& b = Bufs[aC.iPlanes[i].iBuffer];
+		TInt bw = b.iFormat == KNeoDisplayFormatNv12 ? b.iStride : b.iStride / 4;
+		TInt x0 = Max(c.iX, 0), y0 = Max(c.iY, 0), x1 = Min(c.iX + c.iWidth, bw), y1 = Min(c.iY + c.iHeight, (TInt)b.iHeight);
 		if (c.iWidth > 0 && c.iHeight > 0 && x0 < x1 && y0 < y1)
 			{
 			TNeoDisplayRect r = { x0, y0, x1 - x0, y1 - y0 };
@@ -434,7 +485,7 @@ public:
 	virtual TInt DoCreate(TInt aUnit, const TDesC8* aInfo, const TVersion& aVer);
 	virtual TInt Request(TInt aReqNo, TAny* a1, TAny* a2);
 private:
-	TInt Control(TInt aFunction, TAny* a1);
+	TInt Control(TInt aFunction, TAny* a1, TAny* a2);
 	TBool iOwner;
 	};
 
@@ -490,10 +541,10 @@ TInt DNeoDisplayChannel::Request(TInt aReqNo, TAny* a1, TAny* a2)
 			Kern::RequestComplete(st, r);
 		return r;
 		}
-	return Control(aReqNo, a1);
+	return Control(aReqNo, a1, a2);
 	}
 
-TInt DNeoDisplayChannel::Control(TInt aFunction, TAny* a1)
+TInt DNeoDisplayChannel::Control(TInt aFunction, TAny* a1, TAny* a2)
 	{
 	switch (aFunction)
 		{
@@ -548,8 +599,16 @@ TInt DNeoDisplayChannel::Control(TInt aFunction, TAny* a1)
 		}
 	case ENeoDisplayCommit:
 		{
+		// DP5: a2 = the caller's sizeof(TNeoDisplayPlane); 0 = DP4's, without iDstWidth/iDstHeight (left 0)
+		const TInt KDp4Plane = _FOFF(TNeoDisplayPlane, iDstWidth);
+		TInt ps = a2 ? (TInt)a2 : KDp4Plane;
+		if (ps != KDp4Plane && ps != (TInt)sizeof(TNeoDisplayPlane))
+			return KErrArgument;
 		TNeoDisplayCommit c;
-		kumemget32(&c, a1, sizeof(c));
+		memclr(&c, sizeof(c));
+		kumemget32(&c, a1, _FOFF(TNeoDisplayCommit, iPlanes));
+		for (TInt i = 0; i < KNeoDisplayMaxPlanes && i < (TInt)c.iCount; ++i)
+			kumemget32(&c.iPlanes[i], (const TUint8*)a1 + _FOFF(TNeoDisplayCommit, iPlanes) + i * ps, ps);
 		Enter();
 		TInt r = CommitLocked(c);
 		Leave();
@@ -850,6 +909,7 @@ static void SetPlane(TNeoDisplayHwPlane& aP, const STestBuf& aB, TInt aBufW, TBo
 	aP.iFormat = aArgb ? KNeoDisplayFormatArgb8888 : KNeoDisplayFormatXrgb8888;
 	aP.iSrc.iX = aSx, aP.iSrc.iY = aSy, aP.iSrc.iWidth = aW, aP.iSrc.iHeight = aH;
 	aP.iX = aX, aP.iY = aY, aP.iAlpha = aAlpha, aP.iFlags = 0;
+	aP.iPhysUv = 0, aP.iDstWidth = 0, aP.iDstHeight = 0;			// 1:1, RGB
 	}
 
 // commit, then read the screen's signature: aSig[0] the picture, aSig[1] the same once more (stable: equal)

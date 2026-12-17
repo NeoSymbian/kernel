@@ -11,7 +11,12 @@
 // adreno_gpu.c}, drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c and Mesa's MIT register files (a6xx.xml, a6xx_gmu.xml,
 // adreno_pm4.xml); the code is ours. Register addresses below are physical (GPU base 0x5000000 + 4 x Mesa's offset);
 // PM4 register numbers are Mesa's dword offsets.
-// shortcut: one ring, no preemption, no hang detection or recovery (GX5); GX stays on (OOB GPU_SET held, GX1).
+// GX5: a watchdog (1 s with work pending and no retire) recovers a hang: a snapshot to the log, the SQE halted, the
+// bus drained, an RBBM soft reset, the SQE reloaded from the kept firmware, hw init, CP_ME_INIT and secure mode 0 again
+// (Linux a6xx_recover's facts; its GMU-wrapper reset, as the GMU stays up); if the CP won't come back, a GX power cycle
+// through the GMU. Idle power collapse (GX off through the GMU's slumber OOB, on again at the next submit) is behind
+// "gpu idle on".
+// shortcut: one ring, no preemption; GX stays on (OOB GPU_SET held, GX1) unless "gpu idle on".
 // shortcut: no LLC slice for the GPU (gpu.md step 17), its UCHE traffic goes uncached in the LLC: GX6.
 // shortcut: A615 has no APRIV: the memptrs page (fences) is writable from any IB, as on Linux; only the rptr shadow is
 // privileged and the ring and SQE read-only.
@@ -27,16 +32,19 @@
 
 enum {
 	// RBBM, CP, UCHE and the other GX blocks (Mesa a6xx.xml)
-	ERbbmGbifHalt = 0x5000058, EVbifQos = 0x5000040, EHangIntCntl = 0x500007c, EIntClear = 0x50000dc,
+	ERbbmGbifHalt = 0x5000058, ERbbmGbifHaltAck = 0x500005c, ERbbmSwReset = 0x500010c, EVbifQos = 0x5000040,
+	EHangIntCntl = 0x500007c, EIntClear = 0x50000dc,
 	EIntMask = 0x50000e0, EClockCntl = 0x50002b8, EIntStatus = 0x5000804, ERbbmStatus = 0x5000840,
 	ERbbmStatus3 = 0x500084c, EPerfCntl = 0x5001400, EBusyMasked = 0x500142c, ERbbmNcMode = 0x50014d0,
 	ERbBase = 0x5002000, ERbCntl = 0x5002008, ERptrAddr = 0x5002010, ERptr = 0x5002018, EWptr = 0x500201c,
 	ESqeCntl = 0x5002020, ECpHwFault = 0x5002084, ECpIntStatus = 0x500208c, ECpProtStatus = 0x5002090,
 	ESqeBase = 0x50020c0, EProtCntl = 0x500213c, EProt0 = 0x5002140, ERoq1 = 0x5002304, ERoq2 = 0x5002308,
-	EMemPool = 0x500230c, ECpPerfSel0 = 0x5002340, EIb1Base = 0x50024a0, EIb1Rem = 0x50024a8, ECpAhbCntl = 0x5002634,
+	EMemPool = 0x500230c, ECpPerfSel0 = 0x5002340, EIb1Base = 0x50024a0, EIb1Rem = 0x50024a8, EIb2Base = 0x50024ac,
+	EIb2Rem = 0x50024b4, ECpScratch2 = 0x5002214, ECpAhbCntl = 0x5002634,
 	EUcheMode = 0x5003804, EUcheWriteRangeMax = 0x5003814, EUcheWriteThru = 0x500381c, EUcheTrapBase = 0x5003824,
 	EUcheGmemMin = 0x500382c, EUcheGmemMax = 0x5003834, EUcheWays = 0x500385c, EUcheFilter = 0x5003860,
-	EUcheClientPf = 0x5003864, EGbifHalt = 0x500f114, ERbNcMode = 0x5023820, EPcDbgEco = 0x5027800,
+	EUcheClientPf = 0x5003864, EGbifHalt = 0x500f114, EGbifHaltAck = 0x500f118, ERbNcMode = 0x5023820,
+	EPcDbgEco = 0x5027800,
 	ESpNcMode = 0x502b808, ETpl1NcMode = 0x502d810, ESecvidTrust = 0x503d000, ETsbBase = 0x503e000,
 	ETsbSize = 0x503e008, ETsbCntl = 0x503e00c,
 	// the GMU's (CX: always readable while GX1 holds CX on)
@@ -101,7 +109,7 @@ const TUint64 KGlobal = 1ull << 48;
 const TUint32 KGlobalIova = 0x01000000;						// 16 MB up, as Linux's max(16 MB, aperture)
 const TUint32 KRing = 0x0000, KRingSize = 0x8000, KMemptrs = 0x8000, KShadow = 0x9000, KIbs = 0xa000, KSqe = 0x10000,
 	KBlkSize = 0x20000;
-enum { EMemFence = 0, EMemTtbr0 = 2, EMemTtbr0Seq = 4 };		// memptrs words
+enum { EMemFence = 0, EMemTtbr0 = 2, EMemTtbr0Seq = 4, EMemHang = 8, EMemCheck = 9 };	// memptrs words (8, 9: tests)
 const TUint32 KRingDw = KRingSize / 4;
 const TInt KSmmuUnit = 1, KGpuCb = 0;						// the Adreno SMMU; bank 0, which CP_SMMU_TABLE_UPDATE names
 const TUint32 KZapPas = 13, KZapPhys = 0x97a15000, KZapSize = 0x2000;	// DTB gpu@97a15000 (no-map)
@@ -113,11 +121,13 @@ static TUint64 G(TUint32 aOff) { return KGlobal + KGlobalIova + aOff; }	// a glo
 
 struct SAdrenoAs { SSmmuPt* iPt; TUint32 iLastFence; };
 
-enum TCpState { ECpOff, ECpStarting, ECpZapRefused, ECpRunning, ECpFailed };
+enum TCpState { ECpOff, ECpStarting, ECpZapRefused, ECpRunning, ECpFailed, ECpRecovering, ECpSlumber };
 static TCpState Cp;
 static const char* CpWhat = "";
 static TInt CpErr, ZapErr = 1, ApertureAvail = -99, ApertureErr = 1;	// 1: not tried
-static TBool ZapLoaded, CpuSwitch, Bound, Attached;		// Attached: bank 0 is the GPU's
+static TBool ZapLoaded, CpuSwitch, Bound, Attached, Secvid;	// Attached: bank 0 is the GPU's
+static volatile TBool GxOff;								// GX collapsed (or being): no GX register reads
+static const TNeoGpuFw* Fw;									// d_gpu.cpp's images, kept for the boot
 static TUint32 SqeVersion;
 static volatile TUint32* Blk;
 static TPhysAddr BlkPhys;
@@ -143,15 +153,36 @@ static TInt Fail(TCpState aState, TInt aErr, const char* aWhat)
 
 static TBool After(TUint32 aA, TUint32 aB) { return (TInt)(aA - aB) >= 0; }	// fence aA at or past aB
 TBool Adreno_Retired(TUint32 aFence) { return After(RetiredFence, aFence); }
-TBool Adreno_Running() { return Cp == ECpRunning; }
+TBool Adreno_Running() { return Cp == ECpRunning || Cp == ECpRecovering || Cp == ECpSlumber; }
 
 // ---- interrupts: the RBBM (retire, errors) and the GPU's SMMU context bank (faults), both to one DFC
 static volatile TUint32 IrqBits, Irqs, ErrIrqs, CpIntStatus, CpHwFault, CpProtStatus;
-static volatile TUint32 Faults, FaultFsr, FaultFsynr, FaultSid;
+static volatile TUint32 Faults, FaultFsr, FaultFsynr, FaultSid, FaultFence;
 static volatile TUint64 FaultFar;
 static TUint32 Printed;
 static void (*Hook)(TAny*);
 static TAny* HookPtr;
+
+// GX5: the watchdog (NeoGpu_DfcQ, every 100 ms while work is pending or idle collapse waits) and its counters
+const TInt KWatchMs = 100, KHangMs = 1000;
+static void WatchFn(TAny*);
+static TDfc WatchDfc(WatchFn, NULL, 1);
+static void WatchTimerFn(TAny*) { WatchDfc.Add(); }
+static NTimer WatchTimer(WatchTimerFn, NULL);
+static TBool Watching;										// under RingLock: the timer runs
+static TUint32 WatchFence, WatchTick, IdleTick, IdleMs;		// IdleMs 0: no idle collapse (the default)
+static DMutex* PwrLock;										// recovery, slumber and wake: the watchdog vs the monitor
+static volatile TUint32 Hangs, HungFence, RecoverMs, Slumbers, Wakes, WakeMs;
+static TUint32 Ms(TUint32 aTicks) { return (TUint32)((TUint64)aTicks * NKern::TickPeriod() / 1000); }
+static void ArmLocked()											// RingLock held
+	{
+	if (Watching)
+		return;
+	Watching = ETrue;
+	WatchFence = RetiredFence;
+	WatchTick = IdleTick = NKern::TickCount();
+	WatchTimer.OneShot(NKern::TimerTicks(KWatchMs));
+	}
 
 void Adreno_SetRetireHook(void (*aFn)(TAny*), TAny* aPtr)
 	{
@@ -186,10 +217,17 @@ static void DfcFn(TAny*)
 
 static TDfc Dfc(DfcFn, NULL, 1);
 
-static void GpuIsr(TAny*)
+static void AhbOpen()
 	{
 	for (TInt i = 0; i < 1000 && R(EAoFenceCtrl); ++i)
 		{}														// Linux: the AHB fence open (100 us) before RBBM reads
+	}
+
+static void GpuIsr(TAny*)
+	{
+	if (GxOff)
+		return;													// masked before the collapse; nothing of GX to read
+	AhbOpen();
 	TUint32 s = R(EIntStatus);
 	R(EIntClear) = s;
 	++Irqs;
@@ -219,6 +257,11 @@ static void SmmuIsr(TAny*)
 	FaultFar = far;
 	FaultFsynr = fsynr;
 	FaultSid = sid;
+	if (!GxOff)
+		AhbOpen();
+	// shortcut: the fault goes to the IB after the last one the CP finished (scratch 2, written after each IB); a
+	// posted write can fault after the CP moved on. Linux only counts faults per context.
+	FaultFence = GxOff ? RetiredFence + 1 : R(ECpScratch2) + 1;
 	++Faults;
 	Dfc.Add();
 	}
@@ -247,7 +290,13 @@ static void Pkt4(TUint32 aReg, TUint32 aCount)
 	}
 static void Out64(TUint64 aV) { Out((TUint32)aV); Out((TUint32)(aV >> 32)); }
 
-static TUint32 Space() { return (Blk[KShadow / 4] - Wptr - 1) & (KRingDw - 1); }	// the CP's last WHERE_AM_I
+// the CP's last WHERE_AM_I, or CP_RB_RPTR when it is further: the retire's interrupt can come before the CP writes
+// the shadow, and the PDD retries a full ring only at the next retire
+static TUint32 Space()
+	{
+	TUint32 a = (Blk[KShadow / 4] - Wptr - 1) & (KRingDw - 1), b = (R(ERptr) - Wptr - 1) & (KRingDw - 1);
+	return a > b ? a : b;
+	}
 
 // CP_WHERE_AM_I (the rptr shadow, privileged), then CP_RB_WPTR through the GMU's AHB fence (Linux a6xx_flush,
 // fenced_write: a write dropped while GX is collapsing shows in AHB_FENCE_STATUS bit 0; rewrite)
@@ -286,6 +335,14 @@ static void SayState(const char* aWhat)
 	}
 
 // ---- the global block, its tables and the GPU's SMMU context (GX2)
+static void CopySqe(const TNeoGpuFw& aFw)						// from the file's second word; again at every restart
+	{
+	const TUint32* sqe = (const TUint32*)aFw.iSqe.iData;
+	for (TUint32 i = 0; i < (aFw.iSqe.iLen - 4) / 4; ++i)
+		Blk[KSqe / 4 + i] = sqe[1 + i];
+	Barrier();
+	}
+
 static TInt Global(const TNeoGpuFw& aFw)
 	{
 	const TUint32* sqe = (const TUint32*)aFw.iSqe.iData;
@@ -308,9 +365,7 @@ static TInt Global(const TNeoGpuFw& aFw)
 	Blk = (volatile TUint32*)chunk->LinearAddress();
 	for (TUint32 i = 0; i < KBlkSize / 4; ++i)
 		Blk[i] = 0;
-	for (TUint32 i = 0; i < (aFw.iSqe.iLen - 4) / 4; ++i)
-		Blk[KSqe / 4 + i] = sqe[1 + i];
-	Barrier();
+	CopySqe(aFw);
 	if ((r = Smmu_PtNew(GlobalPt, 0)) != KErrNone || (r = Smmu_PtNew(NullPt, KAdrenoVaStart)) != KErrNone)
 		return r;
 	struct { TUint32 iOff, iSize, iFlags; } const maps[] = { { KRing, KRingSize, ESmmuPtReadOnly },
@@ -327,7 +382,8 @@ static TInt Context()
 	if (r != KErrNone)
 		return r;
 	Attached = ETrue;
-	Dfc.SetDfcQ(Kern::DfcQue0());
+	Dfc.SetDfcQ(NeoGpu_DfcQ() ? NeoGpu_DfcQ() : Kern::DfcQue0());	// with the PDD's retires and the watchdog
+	WatchDfc.SetDfcQ(NeoGpu_DfcQ() ? NeoGpu_DfcQ() : Kern::DfcQue0());
 	if ((r = A64_BindSpi(KSmmuCbIntId + KGpuCb, SmmuIsr, NULL)) == KErrNone)
 		r = A64_BindSpi(KGpuIntId, GpuIsr, NULL);
 	Bound = r == KErrNone;
@@ -498,11 +554,21 @@ static TInt Secure(const TNeoGpuFw& aFw, TBool aSecvid)
 
 TInt Adreno_Init(const TNeoGpuFw& aFw, TBool aSecvid)
 	{
-	if (Cp == ECpRunning)
+	if (Adreno_Running())
 		return KErrNone;
+	// shortcut: a failed start (or a failed recovery) stays failed until a reboot; no GMU restart from cold
 	if (Cp == ECpStarting || Cp == ECpFailed)
-		return Cp == ECpFailed ? CpErr : KErrInUse;				// a failed start stays failed until GX5's recovery
+		return Cp == ECpFailed ? CpErr : KErrInUse;
 	TInt r;
+	Fw = &aFw;
+	if (!PwrLock)
+		{
+		NKern::ThreadEnterCS();
+		r = Kern::MutexCreate(PwrLock, _L("AdrenoPwr"), KMutexOrdGeneral1);
+		NKern::ThreadLeaveCS();
+		if (r != KErrNone)
+			return r;
+		}
 	if (Cp == ECpOff)
 		{
 		Cp = ECpStarting;
@@ -522,6 +588,7 @@ TInt Adreno_Init(const TNeoGpuFw& aFw, TBool aSecvid)
 		return Fail(r == KErrAccessDenied ? ECpZapRefused : ECpFailed, r == KErrAccessDenied ? ZapErr : r,
 			r == KErrAccessDenied ? "zap refused (gpu cp secvid: try the SECVID write)" : "set_secure_mode 0");
 	R(EH2gSet) = 1u << (22 + 8);								// clear OOB BOOT_SLUMBER: the GMU leaves its boot mode
+	Secvid = aSecvid;
 	Cp = ECpRunning;
 	CpWhat = "";
 	Kern::Printf("[adreno] cp running: rptr %x, rbbm status %08x", (TUint32)R(ERptr), (TUint32)R(ERbbmStatus));
@@ -659,11 +726,242 @@ TInt Adreno_Submit(SAdrenoAs* aAs, TUint64 aIb, TUint32 aIbDwords, TUint32& aFen
 	Out(f);
 	Flush();
 	aAs->iLastFence = LastFence = aFence = f;
+	ArmLocked();
 	NKern::FMSignal(&RingLock);
 	return KErrNone;
 	}
 
-// ---- the monitor: "gpu cp [secvid]", "gpu selftest [cpu]" (each line < 256 bytes)
+// ---- GX5: hang recovery, idle collapse. Facts from Linux a6xx_gpu.c (a6xx_recover, a6xx_gpu_sw_reset,
+// a6xx_bus_clear_pending_transactions); the code is ours.
+static void PwrWait() { NKern::ThreadEnterCS(); Kern::MutexWait(*PwrLock); }
+static void PwrSignal() { Kern::MutexSignal(*PwrLock); NKern::ThreadLeaveCS(); }
+static void SetCp(TCpState aState) { NKern::FMWait(&RingLock); Cp = aState; NKern::FMSignal(&RingLock); }
+
+static TBool Spin(TUint32 aReg, TUint32 aMask)					// up to 10 ms for every aMask bit in aReg
+	{
+	for (TInt i = 0; i < 1000; ++i)
+		{
+		if ((R(aReg) & aMask) == aMask)
+			return ETrue;
+		Kern::NanoWait(10000);
+		}
+	return EFalse;
+	}
+
+static TBool BusHalt(TBool aGx)									// GBIF: (aGx: the GX side,) new client requests, all AXI
+	{
+	TBool ok = ETrue;
+	if (aGx)
+		{
+		R(ERbbmGbifHalt) = 1;
+		ok = Spin(ERbbmGbifHaltAck, 1);
+		}
+	R(EGbifHalt) = 1;
+	ok = Spin(EGbifHaltAck, 1) && ok;
+	R(EGbifHalt) = 2;
+	ok = Spin(EGbifHaltAck, 2) && ok;
+	R(EGbifHalt) = 0;											// HwInit clears RBBM_GBIF_HALT
+	return ok;
+	}
+
+// the GPU's state again after a reset or a GX collapse (as Linux's hw_init after every resume): the SQE from the kept
+// firmware, the a6xx registers, CP_ME_INIT, secure mode 0 (the zap stays loaded), OOB BOOT_SLUMBER cleared
+static TInt Restart()
+	{
+	CopySqe(*Fw);
+	R(EIntClear) = ~0u;
+	HwInit();
+	TInt r = StartCp();
+	if (r == KErrNone)
+		r = Secure(*Fw, Secvid);
+	if (r == KErrNone)
+		R(EH2gSet) = 1u << (22 + 8);
+	return r;
+	}
+
+static TInt GxCycle()											// GX off and on through the GMU, then Restart
+	{
+	R(EIntMask) = 0;
+	GxOff = ETrue;
+	TInt off = Gmu_GxOff(), r = Gmu_GxOn();
+	if (r == KErrNone)
+		{
+		GxOff = EFalse;
+		r = Restart();
+		}
+	Kern::Printf("[adreno] gx cycle: off %d, on + cp restart %d", off, r);
+	return r;
+	}
+
+static void Recover()											// the watchdog, PwrLock held
+	{
+	NKern::FMWait(&RingLock);
+	TBool hung = Cp == ECpRunning && !Adreno_Retired(LastFence) && RetiredFence == WatchFence;
+	if (hung)
+		Cp = ECpRecovering;
+	TUint32 fence = RetiredFence + 1, t0 = NKern::TickCount();
+	NKern::FMSignal(&RingLock);
+	if (!hung)
+		return;													// it retired after all
+	Kern::Printf("[adreno] hang %d: fence %d not retired in %d ms (seq %d, retired %d, cb0 ttbr0 %08x)", Hangs + 1,
+		fence, KHangMs, Seqno, RetiredFence, (TUint32)Smmu_Ttbr0(KSmmuUnit, KGpuCb));
+	SayState("hang");
+	Kern::Printf("[adreno] hang: ib1 %x%08x rem %d, ib2 %x%08x rem %d, scratch2 %d, memptrs fence %d, shadow %x",
+		(TUint32)R(EIb1Base + 4), (TUint32)R(EIb1Base), (TUint32)R(EIb1Rem), (TUint32)R(EIb2Base + 4),
+		(TUint32)R(EIb2Base), (TUint32)R(EIb2Rem), (TUint32)R(ECpScratch2), Mem()[EMemFence], Blk[KShadow / 4]);
+	R(EIntMask) = 0;
+	R(ESqeCntl) = 3;											// the SQE halted first
+	TBool drained = BusHalt(ETrue);
+	R(ERbbmSwReset) = 1;										// the GX core blocks: asserted >= 100 us
+	(void)R(ERbbmSwReset);
+	Kern::NanoWait(101000);
+	R(ERbbmSwReset) = 0;
+	(void)R(ERbbmSwReset);
+	Kern::NanoWait(1000);
+	Gmu_SptpracOn();
+	NKern::FMWait(&RingLock);
+	Mem()[EMemFence] = RetiredFence = Seqno;					// every fence in the ring is done: the PDD sorts them
+	HungFence = fence;
+	++Hangs;
+	NKern::FMSignal(&RingLock);
+	ErrIrqs = 0;
+	Printed = 0;
+	TInt r = Restart();
+	if (r != KErrNone)
+		{
+		Kern::Printf("[adreno] hang %d: cp restart after the soft reset -> %d; GX power cycle", Hangs, r);
+		r = GxCycle();
+		}
+	RecoverMs = Ms(NKern::TickCount() - t0);
+	if (r != KErrNone)
+		{
+		CpErr = r;
+		CpWhat = "hang recovery";
+		}
+	SetCp(r == KErrNone ? ECpRunning : ECpFailed);
+	Kern::Printf("[adreno] hang %d: %s in %d ms (bus drain %s); fences %d..%d dropped", Hangs, r == KErrNone ?
+		"recovered" : "NOT recovered (gpu stays off until a reboot)", RecoverMs, drained ? "ok" : "timed out", fence,
+		Seqno);
+	}
+
+static TInt WakeLocked()										// PwrLock held, Cp == ECpSlumber
+	{
+	TUint32 t0 = NKern::TickCount();
+	TInt r = Gmu_GxOn();
+	if (r == KErrNone)
+		{
+		GxOff = EFalse;
+		r = Restart();
+		}
+	++Wakes;
+	WakeMs = Ms(NKern::TickCount() - t0);
+	if (r != KErrNone)
+		{
+		CpErr = r;
+		CpWhat = "wake (gx on, cp restart)";
+		Kern::Printf("[adreno] wake -> %d", r);
+		}
+	SetCp(r == KErrNone ? ECpRunning : ECpFailed);
+	return r;
+	}
+
+TInt Adreno_Wake()
+	{
+	if (Cp != ECpSlumber)
+		return Cp == ECpRunning ? KErrNone : KErrNotReady;
+	PwrWait();
+	TInt r = Cp == ECpSlumber ? WakeLocked() : Cp == ECpRunning ? KErrNone : KErrNotReady;
+	PwrSignal();
+	return r;
+	}
+
+// Linux a6xx_pm_suspend's order for a legacy GMU: the GPU idle, the bus drained, then the GMU's slumber (qcom_gmu.cpp)
+static void Slumber()											// the watchdog, PwrLock held
+	{
+	NKern::FMWait(&RingLock);
+	TBool idle = Cp == ECpRunning && Adreno_Retired(LastFence) && !Watching;
+	if (idle)
+		Cp = ECpSlumber;										// submits now answer KErrNotReady: Adreno_Wake
+	NKern::FMSignal(&RingLock);
+	if (!idle)
+		return;
+	if (!Idle(10))
+		{
+		SetCp(ECpRunning);
+		return;
+		}
+	R(EIntMask) = 0;
+	R(EIntClear) = ~0u;
+	BusHalt(EFalse);
+	GxOff = ETrue;
+	Barrier();
+	++Slumbers;
+	TInt r = Gmu_GxOff();
+	if (r != KErrNone)
+		{
+		Kern::Printf("[adreno] slumber -> %d: GX on again", r);
+		WakeLocked();
+		}
+	}
+
+static void WatchFn(TAny*)
+	{
+	TUint32 now = NKern::TickCount();
+	TBool hook = EFalse, hang = EFalse, sleep = EFalse;
+	NKern::FMWait(&RingLock);
+	Watching = EFalse;
+	if (Cp == ECpRunning)
+		{
+		TUint32 f = Mem()[EMemFence];
+		if (After(f, RetiredFence) && f != RetiredFence)
+			{
+			RetiredFence = f;									// a retire whose interrupt hasn't come (or won't)
+			hook = ETrue;
+			}
+		if (!Adreno_Retired(LastFence))
+			{
+			IdleTick = now;
+			if (RetiredFence != WatchFence)
+				{
+				WatchFence = RetiredFence;
+				WatchTick = now;
+				}
+			hang = Ms(now - WatchTick) >= (TUint32)KHangMs;
+			Watching = !hang;
+			}
+		else if (IdleMs)
+			{
+			sleep = Ms(now - IdleTick) >= IdleMs;
+			Watching = !sleep;
+			}
+		if (Watching)
+			WatchTimer.OneShot(NKern::TimerTicks(KWatchMs));
+		}
+	NKern::FMSignal(&RingLock);
+	if (hang || sleep)
+		{
+		PwrWait();
+		if (hang)
+			Recover();
+		else
+			Slumber();
+		PwrSignal();
+		hook = hook || hang;
+		}
+	if (hook && Hook)
+		Hook(HookPtr);
+	}
+
+void Adreno_Faults(TUint32& aHangs, TUint32& aHungFence, TUint32& aSmmuFaults, TUint32& aFaultFence)
+	{
+	aHangs = Hangs;
+	aHungFence = HungFence;
+	aSmmuFaults = Faults;
+	aFaultFence = FaultFence;
+	}
+
+// ---- the monitor: "gpu cp [secvid]", "gpu selftest [cpu]", "gpu hang", "gpu stress SECS", "gpu idle [on [MS]|off]"
+// (each line < 256 bytes)
 static TBool Eq(const TPtrC8& aWord, const char* aLit)
 	{
 	TInt n = 0;
@@ -674,11 +972,14 @@ static TBool Eq(const TPtrC8& aWord, const char* aLit)
 
 void Adreno_Status()
 	{
-	static const char* const KCp[] = { "off", "starting", "zap refused", "running", "failed" };
+	static const char* const KCp[] = { "off", "starting", "zap refused", "running", "failed", "recovering", "slumber" };
 	A64Mon_Say("adreno: cp %s %d %s; sqe %x; aperture scm %d -> %d; zap %d; %s switch; seq %d retired %d; irqs %d "
 		"(errors %d) smmu faults %d; fence drops %d", KCp[Cp], CpErr, CpWhat, SqeVersion, ApertureAvail, ApertureErr,
 		ZapErr, CpuSwitch ? "cpu" : "cp", Seqno, RetiredFence, Irqs, ErrIrqs, Faults, FenceDrops);
-	if (Attached)
+	A64Mon_Say("adreno: hangs %d (last fence %d, recovery %d ms); idle collapse %s %d ms: slumbers %d, wakes %d (last %d "
+		"ms)%s", Hangs, HungFence, RecoverMs, IdleMs ? "on" : "off", IdleMs, Slumbers, Wakes, WakeMs,
+		GxOff ? "; GX off" : "");
+	if (Attached && !GxOff)
 		A64Mon_Say("adreno: rptr %x wptr %x shadow %x; rbbm status %08x int %08x; cb0 ttbr0 %08x; memptrs fence %d "
 			"ttbr0 %08x", (TUint32)R(ERptr), Wptr, Blk[KShadow / 4], (TUint32)R(ERbbmStatus), (TUint32)R(EIntStatus),
 			(TUint32)Smmu_Ttbr0(KSmmuUnit, KGpuCb), Mem()[EMemFence], Mem()[EMemTtbr0]);
@@ -721,7 +1022,7 @@ static TBool Run(SAdrenoAs* aAs, TUint32 aIbAt, TUint32 aDwords, TUint32& aFence
 
 static void SelfTest(TBool aCpu)
 	{
-	if (Cp != ECpRunning)
+	if (Adreno_Wake() != KErrNone)
 		{
 		A64Mon_Say("selftest: the CP is not running (gpu cp first; see the adreno line of 'gpu')");
 		return;
@@ -831,10 +1132,187 @@ static void SelfTest(TBool aCpu)
 		NKern::ThreadLeaveCS();
 		}
 	A64Mon_Say("selftest: %d/4 passed (%s switch)%s", passed, CpuSwitch ? "cpu" : "cp",
-		idle ? "" : "; the GPU is stuck: buffers kept, no recovery before GX5 (reboot)");
+		idle ? "" : "; the GPU is still busy: buffers kept (the watchdog recovers a hang within 1 s)");
 	}
 
-void Adreno_Monitor(TInt aArgc, const TPtrC8* aArg, const TNeoGpuFw* aFw, TBool aGxOn)
+// "gpu hang": a CP_WAIT_REG_MEM on a memptrs word that never comes, in a test address space; the watchdog must find
+// it, recover, and a CP_MEM_WRITE must run after
+const TUint32 KHangIb = 0xc0, KStressIb = 0x100;				// kernel IB page slots (dwords)
+
+static void HangTest()
+	{
+	SAdrenoAs* as = NULL;
+	TInt r = Adreno_Wake();
+	if (r == KErrNone)
+		r = Adreno_AddrSpaceCreate(as);
+	if (r != KErrNone)
+		{
+		A64Mon_Say("gpu hang: %d (the CP is not running, or no memory)", r);
+		return;
+		}
+	Mem()[EMemHang] = Mem()[EMemCheck] = 0;
+	volatile TUint32* ib = Ibs() + KHangIb;
+	const TUint64 at = G(KMemptrs + 4 * EMemHang);
+	ib[0] = Type7(ECpWaitRegMem, 6);
+	ib[1] = 0x13;												// equal, memory
+	ib[2] = (TUint32)at;
+	ib[3] = (TUint32)(at >> 32);
+	ib[4] = 0xcafe;												// never written
+	ib[5] = ~0u;
+	ib[6] = 16;
+	Barrier();
+	TUint32 hangs = Hangs, f = 0, t0 = NKern::TickCount();
+	r = Adreno_Submit(as, G(KIbs + 4 * KHangIb), 7, f);
+	while (r == KErrNone && (Hangs == hangs || Cp == ECpRecovering) && Ms(NKern::TickCount() - t0) < 5000)
+		NKern::Sleep(NKern::TimerTicks(5));
+	TUint32 seen = Ms(NKern::TickCount() - t0);
+	if (r != KErrNone || Hangs == hangs)
+		{
+		A64Mon_Say("gpu hang: submit %d, fence %d; no recovery in %d ms (retired %d) -> FAIL", r, f, seen, RetiredFence);
+		return;													// the address space stays: the GPU may still use it
+		}
+	TUint32 g = 0, n = MemWrite(KHangIb + 8, G(KMemptrs + 4 * EMemCheck), 0x600d0005);
+	TInt ms = 0;
+	TBool alive = Cp == ECpRunning && Run(as, KHangIb + 8, n, g, ms);
+	TBool ok = alive && Mem()[EMemCheck] == 0x600d0005 && HungFence == f;
+	A64Mon_Say("gpu hang: fence %d (hang %d at fence %d) recovered %d ms after the submit, recovery %d ms; then fence "
+		"%d %s in %d ms, write %08x -> %s", f, Hangs, HungFence, seen, RecoverMs, g, alive ? "retired" : "NOT retired", ms,
+		Mem()[EMemCheck], ok ? "PASS" : "FAIL");
+	if (Adreno_Retired(LastFence))
+		Adreno_AddrSpaceDestroy(as);
+	}
+
+// "gpu stress SECS": a thread submits CP_MEM_WRITEs for SECS seconds, alternating two address spaces (a TTBR0 switch
+// each time), and checks each value; progress every minute and the result go to the kernel log
+static volatile TUint32 StressOn;
+static TUint32 StressSecs;
+
+static TInt StressThread(TAny*)
+	{
+	SAdrenoAs* as[2] = { NULL, NULL };
+	TPhysAddr phys = 0;
+	DPlatChunkHw* chunk = NULL;
+	NKern::ThreadEnterCS();
+	TInt r = Epoc::AllocPhysicalRam(0x2000, phys);
+	if (r == KErrNone && (r = DPlatChunkHw::New(chunk, phys, 0x2000, EMapAttrSupRw | EMapAttrBufferedNC)) != KErrNone)
+		Epoc::FreePhysicalRam(phys, 0x2000);
+	NKern::ThreadLeaveCS();
+	for (TInt i = 0; i < 2 && r == KErrNone; ++i)
+		if ((r = Adreno_AddrSpaceCreate(as[i])) == KErrNone)
+			r = Adreno_Map(as[i], KAdrenoVaStart, phys + 0x1000 * i, 0x1000, EFalse);
+	TUint32 t0 = NKern::TickCount(), last = t0, hangs = Hangs, wakes = Wakes, n = 0, bad = 0, worst = 0;
+	while (r == KErrNone && Ms(NKern::TickCount() - t0) < StressSecs * 1000)
+		{
+		TInt k = n & 1;
+		volatile TUint32* buf = (volatile TUint32*)chunk->LinearAddress() + 0x400 * k;
+		TUint32 v = 0x5e000000 | (n & 0xffffff), f = 0, s = NKern::TickCount();
+		TUint32 dw = MemWrite(KStressIb, KAdrenoVaStart, v);
+		Barrier();
+		if ((r = Adreno_Wake()) == KErrNone)
+			r = Adreno_Submit(as[k], G(KIbs + 4 * KStressIb), dw, f);
+		if (r == KErrNotReady && Adreno_Running())
+			{
+			r = KErrNone;										// recovering, or a slumber came between: again
+			NKern::Sleep(NKern::TimerTicks(10));
+			continue;
+			}
+		if (r == KErrOverflow || r == KErrInUse)
+			{
+			r = KErrNone;
+			NKern::Sleep(1);
+			continue;
+			}
+		while (r == KErrNone && !Adreno_Retired(f) && Ms(NKern::TickCount() - s) < 3000)
+			NKern::Sleep(1);
+		TUint32 ms = Ms(NKern::TickCount() - s);
+		worst = ms > worst ? ms : worst;
+		++n;
+		if (r != KErrNone || !Adreno_Retired(f) || buf[0] != v)
+			{
+			if (++bad <= 4)
+				Kern::Printf("[adreno] stress: submit %d: %d, fence %d %s, %08x (want %08x)", n, r, f,
+					Adreno_Retired(f) ? "retired" : "NOT retired", buf[0], v);
+			if (!Adreno_Retired(f))
+				break;											// the GPU is gone: keep the buffers
+			}
+		if (Ms(NKern::TickCount() - last) >= 60000)
+			{
+			last = NKern::TickCount();
+			Kern::Printf("[adreno] stress: %d s, %d submits, %d bad, worst %d ms, hangs +%d, wakes +%d",
+				Ms(last - t0) / 1000, n, bad, worst, Hangs - hangs, Wakes - wakes);
+			}
+		}
+	Kern::Printf("[adreno] stress done: %d s, %d submits, %d bad, worst %d ms, hangs +%d (last recovery %d ms), wakes +%d "
+		"-> %s (%d)", Ms(NKern::TickCount() - t0) / 1000, n, bad, worst, Hangs - hangs, RecoverMs, Wakes - wakes,
+		r == KErrNone && n && !bad && Hangs == hangs ? "PASS" : "FAIL", r);
+	if (Adreno_Retired(LastFence))
+		{
+		Adreno_AddrSpaceDestroy(as[0]);
+		Adreno_AddrSpaceDestroy(as[1]);
+		NKern::ThreadEnterCS();
+		if (chunk)
+			{
+			chunk->Close(NULL);
+			Epoc::FreePhysicalRam(phys, 0x2000);
+			}
+		NKern::ThreadLeaveCS();
+		}
+	StressOn = 0;
+	return KErrNone;
+	}
+
+static void Stress(TUint32 aSecs)
+	{
+	if (!Adreno_Running() || !aSecs)
+		{
+		A64Mon_Say("gpu stress SECS: the CP must run (gpu cp), SECS > 0");
+		return;
+		}
+	if (__e32_atomic_swp_ord32(&StressOn, 1))
+		{
+		A64Mon_Say("gpu stress: one runs already (its result goes to the log)");
+		return;
+		}
+	StressSecs = aSecs;
+	SThreadCreateInfo info;
+	info.iType = EThreadSupervisor;
+	info.iFunction = StressThread;
+	info.iPtr = NULL;
+	info.iSupervisorStack = NULL;
+	info.iSupervisorStackSize = 0;
+	info.iInitialThreadPriority = 24;
+	info.iName.Set(_L("GpuStress"));
+	info.iTotalSize = sizeof(info);
+	TInt r = Kern::ThreadCreate(info);							// the monitor line runs in a critical section
+	if (r == KErrNone)
+		Kern::ThreadResume(*(DThread*)info.iHandle);
+	else
+		StressOn = 0;
+	A64Mon_Say("gpu stress %d s -> %d: progress each minute and the verdict in the log ([adreno] stress)", aSecs, r);
+	}
+
+static void IdleCmd(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
+	{
+	if (aArgc >= 3 && Eq(aArg[2], "on"))
+		{
+		IdleMs = aArgc >= 4 && aNum[3] >= 100 ? (TUint32)aNum[3] : 500;
+		NKern::FMWait(&RingLock);
+		if (Cp == ECpRunning)
+			ArmLocked();										// collapses after IdleMs even with no submit
+		NKern::FMSignal(&RingLock);
+		}
+	else if (aArgc >= 3 && Eq(aArg[2], "off"))
+		{
+		IdleMs = 0;
+		TInt r = Adreno_Wake();
+		if (r != KErrNone)
+			A64Mon_Say("gpu idle off: wake -> %d", r);
+		}
+	A64Mon_Say("gpu idle: collapse %s after %d ms idle (default off; gpu idle on [MS] | off); cp %d, slumbers %d, "
+		"wakes %d", IdleMs ? "on" : "off", IdleMs, Cp, Slumbers, Wakes);
+	}
+
+void Adreno_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum, const TNeoGpuFw* aFw, TBool aGxOn)
 	{
 	if (Eq(aArg[1], "cp"))
 		{
@@ -849,6 +1327,12 @@ void Adreno_Monitor(TInt aArgc, const TPtrC8* aArg, const TNeoGpuFw* aFw, TBool 
 		}
 	else if (Eq(aArg[1], "selftest"))
 		SelfTest(aArgc >= 3 && Eq(aArg[2], "cpu"));
+	else if (Eq(aArg[1], "hang"))
+		HangTest();
+	else if (Eq(aArg[1], "stress"))
+		Stress(aArgc >= 3 ? (TUint32)aNum[2] : 0);
+	else if (Eq(aArg[1], "idle"))
+		IdleCmd(aArgc, aArg, aNum);
 	else
-		A64Mon_Say("gpu [cp [secvid] | selftest [cpu]]");
+		A64Mon_Say("gpu [cp [secvid] | selftest [cpu] | hang | stress SECS | idle [on [MS] | off]]");
 	}

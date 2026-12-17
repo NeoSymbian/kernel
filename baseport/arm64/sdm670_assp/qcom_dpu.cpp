@@ -489,7 +489,9 @@ TInt NeoDisplayHw_Info(TNeoDisplayHwInfo& aInfo)
 	if (Pipeline() != KErrNone || R(KVig0 + ESrcSize) != ((TUint32)KH << 16 | KW))
 		return KErrNotReady;									// not ABL's pipeline: nothing to drive
 	aInfo.iWidth = KW, aInfo.iHeight = KH, aInfo.iRefreshMilliHz = 60000;
-	aInfo.iCaps = KNeoDisplayCapVsyncIrq | KNeoDisplayCapScanout | KNeoDisplayCapPlanes;
+	// Queue: NeoDisplayHw_Planes only writes registers, so the LDD may arm a queued stack from Isr at pp_done, about
+	// 3 ms before the next latch (rd_ptr/TE; Pixel: rd_ptr 3035 us after pp_done)
+	aInfo.iCaps = KNeoDisplayCapVsyncIrq | KNeoDisplayCapScanout | KNeoDisplayCapPlanes | KNeoDisplayCapQueue;
 	return KErrNone;
 	}
 
@@ -679,7 +681,8 @@ static TUint32 FlushMask(TInt aCount)
 	}
 
 // DP4: the LDD's stack, armed for the next autorefresh frame like a Present (no wait: NeoDisplay_Frame reports the
-// latch by VIG0's flush bit, which every stack sets). The LDD allows one in flight, so no flush is pending here
+// latch by VIG0's flush bit, which every stack sets). The LDD allows one in flight, so no flush is pending here.
+// Thread context with the LDD's lock, or Isr (a queued stack, KNeoDisplayCapQueue): register writes only, no prints
 TInt NeoDisplayHw_Planes(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	{
 	if (Pipeline() != KErrNone)

@@ -43,7 +43,11 @@ enum TNeoDisplayControl
 															// last Present or Commit isn't on screen, with the iClean
 															// rectangles already cleaned: retry with them empty). The next Present after
 															// a Commit shows that buffer alone again. KErrArgument: a bad
-															// count, buffer, format, alpha, or a plane off the screen
+															// count, buffer, format, alpha, or a plane off the screen.
+															// With KNeoDisplayCapQueue, one more Commit queues behind the
+															// one in flight (KErrNone, its serial): the frame boundary that
+															// reports the first on screen arms it, so it takes the next
+															// frame. KErrNotReady then only while both are taken
 	};
 
 // DoRequest(function, status, a1): asynchronous ops, one of each outstanding (a second: KErrInUse). Both complete
@@ -65,6 +69,7 @@ const TUint32 KNeoDisplayCapScanout = 0x2;					// Present scans the buffer out (
 const TUint32 KNeoDisplayCapImport = 0x4;					// ENeoDisplayBufferImport works
 const TUint32 KNeoDisplayCapPlanes = 0x8;					// ENeoDisplayCommit works (DP4), up to iPlanes planes
 const TUint32 KNeoDisplayCapCleanFirst = 0x10;				// a Commit's KErrNotReady has cleaned its iClean (dp4-miss)
+const TUint32 KNeoDisplayCapQueue = 0x20;					// a Commit can queue behind the one in flight (dp4-miss)
 
 struct TNeoDisplayInfo
 	{
@@ -105,7 +110,7 @@ struct TNeoDisplayFrame
 	TUint64 iFrame;											// a running count of frame boundaries (it rises only while vsync runs)
 	TUint64 iTimeNs;										// when: the generic timer (User::FastCounter's clock) in ns
 	TUint32 iSerial;										// in: NotifyPresented's serial; out: the serial on screen (0: none)
-	TUint32 iPad;
+	TUint32 iPad;											// out: iFrame's low 32 bits when iSerial was reported on screen
 	};
 
 // DP4: planes. A commit replaces the whole stack, bottom plane first. No scaling: a plane shows its crop 1:1 at

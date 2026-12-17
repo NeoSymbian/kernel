@@ -156,7 +156,7 @@ TInt NeoDisplayHw_Vsync(TBool aOn)							// thread context (the LDD's lock or th
 	return KErrNone;
 	}
 
-// shortcut: the damage is copied at once, in the caller's thread (no tearing to avoid on QEMU); DP3's planes compose here
+// shortcut: the damage is copied at once, in the caller's thread (no tearing to avoid on QEMU)
 void NeoDisplayHw_Present(TPhysAddr, TLinAddr aKern, TUint32 aStride, const TNeoDisplayRect& aD)
 	{
 	TUint8* fb = (TUint8*)A64_FbLinear();
@@ -165,6 +165,43 @@ void NeoDisplayHw_Present(TPhysAddr, TLinAddr aKern, TUint32 aStride, const TNeo
 	}
 
 TInt NeoDisplayHw_Restore() { return KErrNone; }				// the framebuffer is the boot one: it keeps the last frame
+
+// DP3: the plane list composed by the CPU into the framebuffer at once; Commit(NULL, 0) leaves the last picture (the
+// window server repaints over it, as after a channel closes)
+TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
+	{
+	TInt w = A64_FbWidth, h = A64_FbHeight;
+	if (!A64_FbLinear() || aCount < 0 || aCount > KNeoDisplayHwMaxPlanes)
+		return KErrArgument;
+	for (TInt i = 0; i < aCount; ++i)
+		{
+		const TNeoDisplayHwPlane& p = aPlanes[i];
+		const TNeoDisplayRect& s = p.iSrc;
+		if ((p.iFormat != KNeoDisplayFormatXrgb8888 && p.iFormat != KNeoDisplayFormatArgb8888) || p.iAlpha > 255 ||
+			s.iWidth <= 0 || s.iHeight <= 0 || s.iX < 0 || s.iY < 0 || s.iX + s.iWidth > (TInt)p.iStride / 4 ||
+			p.iX < 0 || p.iY < 0 || p.iX + s.iWidth > w || p.iY + s.iHeight > h)
+			return KErrArgument;
+		}
+	if (aCount)
+		NeoDisplay_Compose((TUint32*)A64_FbLinear(), A64_FbStride, w, h, aPlanes, aCount, 0);
+	return KErrNone;
+	}
+
+TInt NeoDisplayHw_Signature(TUint32* aSig)						// FNV-1a over the visible pixels, twice; no health
+	{
+	const TUint8* fb = (const TUint8*)A64_FbLinear();
+	if (!fb)
+		return KErrNotReady;
+	TUint32 h = 2166136261u;
+	for (TInt y = 0; y < A64_FbHeight; ++y)
+		{
+		const TUint32* row = (const TUint32*)(fb + y * A64_FbStride);
+		for (TInt x = 0; x < A64_FbWidth; ++x)
+			h = (h ^ (row[x] & 0xffffff)) * 16777619u;			// the X byte isn't shown
+		}
+	aSig[0] = aSig[1] = h, aSig[2] = 0;
+	return KErrNone;
+	}
 
 void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)	// "dpu" on QEMU: the LDD's state and tests
 	{

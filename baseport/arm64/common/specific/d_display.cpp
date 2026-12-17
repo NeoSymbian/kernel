@@ -32,6 +32,11 @@ static TUint64 Frames, FrameTs;
 static TUint32 Serial, Pending, Shown;						// last handed out, in flight (0: none), on screen (0: none)
 static TUint32 PendingBufs, ShownBufs;						// the buffers in flight and on screen, a bit per id
 static TBool Stacked;											// the last Present or Commit was a plane stack (DP4)
+static TUint32 ShownFrame;										// Frames when Shown was reported (dp4-miss)
+// dp4-miss, KNeoDisplayCapQueue: one Commit behind Pending, armed by the frame boundary that reports Pending shown
+// (in its interrupt: the board's NeoDisplayHw_Planes is then interrupt-safe), well before the next latch
+static TUint32 Queued, QueuedBufs, QueuedCount, QueueErrors;
+static TNeoDisplayHwPlane QueuedHw[KNeoDisplayMaxPlanes];
 static SWaiter VsyncW, PresentedW;
 struct STest { TBool iOn; TInt iN; TUint64 iLast, iMin, iMax, iSum; TInt iOff; };	// vsynctest's intervals
 static STest Test;
@@ -64,8 +69,16 @@ void NeoDisplay_Frame(TUint64 aTimestamp, TBool aLatched)
 	FrameTs = aTimestamp;
 	if (aLatched && Pending)
 		{
-		Shown = Pending, ShownBufs = PendingBufs;
+		Shown = Pending, ShownBufs = PendingBufs, ShownFrame = (TUint32)Frames;
 		Pending = 0, PendingBufs = 0;
+		if (Queued)
+			{
+			if (NeoDisplayHw_Planes(QueuedHw, QueuedCount) == KErrNone)
+				Pending = Queued, PendingBufs = QueuedBufs;
+			else
+				Shown = Queued, ++QueueErrors;					// never armed: reported so its waiters don't hang
+			Queued = 0, QueuedBufs = 0;
+			}
 		}
 	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
 	if (NKern::CurrentContext() == NKern::EThread)
@@ -79,7 +92,7 @@ static void Snapshot(TNeoDisplayFrame& aF)					// FrameLock held
 	aF.iFrame = Frames;
 	aF.iTimeNs = FrameTs;									// raw; Ns() outside the lock
 	aF.iSerial = Shown;
-	aF.iPad = 0;
+	aF.iPad = ShownFrame;
 	}
 
 // aThread: the waiter's thread, taken under FrameLock as it was disarmed (once the request completes, its thread can
@@ -238,7 +251,7 @@ static TInt FreeLocked(TUint32 aId)
 	if (aId >= (TUint32)KNeoDisplayMaxBuffers || !Bufs[aId].iChunk)
 		return KErrArgument;
 	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
-	TBool busy = ((ShownBufs | PendingBufs) >> aId) & 1;
+	TBool busy = ((ShownBufs | PendingBufs | QueuedBufs) >> aId) & 1;
 	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
 	if (busy)
 		return KErrInUse;
@@ -326,11 +339,9 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 		hw[i].iFlags = p.iFlags & KNeoDisplayPlanePremultiplied;
 		bufs |= 1u << p.iBuffer;
 		}
-	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
-	TBool busy = Pending != 0;
-	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
-	if (busy)
-		return KErrNotReady;
+	// DP4 (dp4-miss): cleaned before the busy check, so a caller can clean while the last commit is still in flight
+	// (KErrNotReady: cleaned, not committed) and commit with no clean right after it lands, inside the short gap
+	// between the frame report and the next latch
 	for (TUint32 i = 0; i < aC.iCount; ++i)
 		{
 		const TNeoDisplayRect& c = aC.iPlanes[i].iClean;
@@ -341,6 +352,24 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 			Clean(Bufs[aC.iPlanes[i].iBuffer], r);
 			}
 		}
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	TBool busy = Pending != 0;
+	TBool queue = busy && !Queued && (Hw.iCaps & KNeoDisplayCapQueue);
+	if (queue)
+		{
+		memcpy(QueuedHw, hw, aC.iCount * sizeof(hw[0]));
+		QueuedCount = aC.iCount, QueuedBufs = bufs;
+		Serial = Serial + 1 ? Serial + 1 : 1;
+		Queued = aC.iSerial = Serial;
+		}
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	if (queue)
+		{
+		Stacked = ETrue;
+		return KErrNone;
+		}
+	if (busy)
+		return KErrNotReady;
 	TInt r = NeoDisplayHw_Planes(hw, aC.iCount);
 	if (r != KErrNone)
 		return r;
@@ -364,9 +393,12 @@ static TInt OpenLocked(const TAny* aOwner)
 // the owner is gone: the boot framebuffer back, then the buffers freed (only once the display stopped reading them)
 static void CloseLocked()
 	{
+	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	Queued = 0, QueuedBufs = 0;										// not armed by a frame boundary from here on
+	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
 	TInt r = NeoDisplayHw_Restore();
 	NeoDisplayHw_Vsync(EFalse);
-	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
+	irq = __SPIN_LOCK_IRQSAVE(FrameLock);
 	Serial = Pending = Shown = 0, PendingBufs = ShownBufs = 0;		// the next owner's serials start at 1
 	Stacked = EFalse;
 	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
@@ -460,7 +492,8 @@ TInt DNeoDisplayChannel::Control(TInt aFunction, TAny* a1)
 	case ENeoDisplayGetInfo:
 		{
 		TNeoDisplayInfo i = { Hw.iWidth, Hw.iHeight, Hw.iWidth * 4, KNeoDisplayFormatXrgb8888, Hw.iRefreshMilliHz,
-			Hw.iCaps & KNeoDisplayCapPlanes ? (TUint32)KNeoDisplayMaxPlanes : 1, Hw.iCaps | KNeoDisplayCapImport,
+			Hw.iCaps & KNeoDisplayCapPlanes ? (TUint32)KNeoDisplayMaxPlanes : 1, Hw.iCaps | KNeoDisplayCapImport |
+			(Hw.iCaps & KNeoDisplayCapPlanes ? KNeoDisplayCapCleanFirst : 0),
 			KNeoDisplayMaxBuffers };
 		kumemput32(a1, &i, sizeof(i));
 		return KErrNone;
@@ -567,13 +600,14 @@ static void Status()
 	{
 	TInt irq = __SPIN_LOCK_IRQSAVE(FrameLock);
 	TUint64 frames = Frames, ts = FrameTs;
-	TUint32 serial = Serial, pending = Pending, shown = Shown;
-	TInt pb = PendingBufs, sb = ShownBufs;
+	TUint32 serial = Serial, pending = Pending, shown = Shown, queued = Queued, errors = QueueErrors;
+	TInt pb = PendingBufs, sb = ShownBufs, qb = QueuedBufs;
 	TBool v = VsyncW.iArmed, p = PresentedW.iArmed;
 	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
-	A64Mon_Say("display: channel %s; frames %d (last at %d ms); serial %d, pending %d (bufs %x), shown %d (bufs %x);"
-		" waiting vsync %d presented %d", !TheOwner ? "closed" : TheOwner == (const TAny*)&Test ? "the monitor's test" : "open",
-		(TInt)frames, (TInt)(Ns(ts) / 1000000), serial, pending, pb, shown, sb, v, p);
+	A64Mon_Say("display: channel %s; frames %d (last at %d ms); serial %d, pending %d (bufs %x), shown %d (bufs %x),"
+		" queued %d (bufs %x, %d failed); waiting vsync %d presented %d",
+		!TheOwner ? "closed" : TheOwner == (const TAny*)&Test ? "the monitor's test" : "open",
+		(TInt)frames, (TInt)(Ns(ts) / 1000000), serial, pending, pb, shown, sb, queued, qb, errors, v, p);
 	for (TInt i = 0; i < KNeoDisplayMaxBuffers; ++i)
 		if (Bufs[i].iChunk)
 			A64Mon_Say("display buf %d: phys %08x stride %d%s", i, Bufs[i].iPhys, Bufs[i].iStride,

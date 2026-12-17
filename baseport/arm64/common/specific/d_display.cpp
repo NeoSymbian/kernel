@@ -269,7 +269,8 @@ static TInt FreeLocked(TUint32 aId)
 
 static void Clean(const SBuf& aB, const TNeoDisplayRect& aD)	// a rectangle inside the buffer
 	{
-	if (aD.iWidth * 4 == (TInt)aB.iStride)						// whole lines: one range
+	// whole lines: one range (GX8: with a padded line, the padding is cleaned too)
+	if (aD.iWidth * 4 == (TInt)aB.iStride || (aD.iX == 0 && (TUint32)aD.iWidth == Hw.iWidth))
 		Cache::SyncMemoryBeforeDmaWrite(aB.iKern + aD.iY * aB.iStride, aD.iHeight * aB.iStride);
 	else
 		for (TInt y = aD.iY; y < aD.iY + aD.iHeight; ++y)

@@ -55,18 +55,17 @@ static TInt Pil(TUint aCmd, TUint32 aArgInfo, const TUint64* aArgs, TInt aCount,
 // are one at a time (Scm_Call's lock). A slot is claimed and found under SlotLock; only its owner fills and frees it.
 struct SLoad
 	{
-	TUint32 iPas;										// KNoPas: free
-	TUint32 iBase, iPhys, iSize, iPhnum;
+	TBool iUsed;
+	TUint32 iPas, iBase, iPhys, iSize, iPhnum;
 	SPhdr iPh[32];
 	};
-const TUint32 KNoPas = 0xffffffff;
-static SLoad Slots[4] = { { KNoPas }, { KNoPas }, { KNoPas }, { KNoPas } };
+static SLoad Slots[4];
 static NFastMutex SlotLock;
 
-static SLoad* Find(TUint32 aPas)
+static SLoad* Find(TUint32 aPas, TBool aUsed = ETrue)	// aUsed false: a free slot
 	{
 	for (TUint i = 0; i < sizeof(Slots) / sizeof(Slots[0]); ++i)
-		if (Slots[i].iPas == aPas)
+		if (aUsed ? Slots[i].iUsed && Slots[i].iPas == aPas : !Slots[i].iUsed)
 			return &Slots[i];
 	return NULL;
 	}
@@ -75,14 +74,14 @@ static TInt Busy()										// loads in flight
 	{
 	TInt n = 0;
 	for (TUint i = 0; i < sizeof(Slots) / sizeof(Slots[0]); ++i)
-		n += Slots[i].iPas != KNoPas;
+		n += Slots[i].iUsed;
 	return n;
 	}
 
 static void Done(SLoad* aL)
 	{
 	NKern::FMWait(&SlotLock);
-	aL->iPas = KNoPas;
+	aL->iUsed = EFalse;
 	NKern::FMSignal(&SlotLock);
 	}
 
@@ -161,9 +160,12 @@ TInt Pas_Begin(TUint32 aPas, const TUint8* aMdt, TUint32 aMdtLen, TUint32 aPhys,
 	for (TInt i = 0; ; ++i)
 		{
 		NKern::FMWait(&SlotLock);
-		SLoad* l = Find(aPas) ? NULL : Find(KNoPas);	// the same peripheral twice (or all slots taken) waits
+		SLoad* l = Find(aPas) ? NULL : Find(0, EFalse);	// the same peripheral twice (or all slots taken) waits
 		if (l)
+			{
+			l->iUsed = ETrue;
 			l->iPas = aPas;
+			}
 		TInt others = Busy() - (l != NULL);
 		NKern::FMSignal(&SlotLock);
 		TInt r = KErrInUse;

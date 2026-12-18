@@ -21,12 +21,15 @@
 //                           under autorefresh; with kick, Linux's command-mode commit (autorefresh off, FLUSH, START,
 //                           autorefresh back on). mask: the flush bits (default VIG0 only)
 //   dpu misr                CRCs of LM_0's and INTF_1's output (MISR) over two frames
+//   dpu pipes               DP5: every pipe's registers (VIG1's scaler and CSC too), LM_0, CTL_0, underruns (read-only)
 //   dpu fliptest [kick]     buffers 1 and 2 alternated 120 times; latch latency, frames, mid-frame latches
 //   dpu planetest [kick] [steps] [secs]   DP3 (d_display.cpp): a 4-plane commit vs the CPU's picture of it on VIG0, by
 //                           MISR; kick: commit the command-mode way (autorefresh off, FLUSH + START), not under
 //                           autorefresh; steps: the diagnosis (one plane at a time, each pipe, format, crop, position, z);
 //                           colors: solid colours DMA2 vs VIG0, the background via DMA2, a card's offset, the registers
 // DP3: NeoDisplayHw_Commit stacks up to 4 planes on LM_0: VIG0, DMA2, DMA1, DMA0 at blend stages 1..4.
+// DP5: a video plane (NV12, or a size on screen other than its crop's) goes on VIG1 instead: QSEED3 scales it
+// (bilinear), the 10-bit CSC converts NV12 (BT.601 or BT.709, limited range) to RGB (KNeoDisplayCapVideo).
 // Facts (offsets, bits, the order of the command-mode kick and of turning autorefresh off) from Linux
 // drivers/gpu/drm/msm/disp/dpu1 (dpu_hw_{sspp,ctl,pingpong,lm,intf,vbif,util}.c, dpu_encoder_phys_cmd.c); the code is
 // ours.
@@ -44,10 +47,10 @@ const TUint32 KTop = 0x0ae01000, KCtl = 0x0ae02000, KVig0 = 0x0ae05000, KLm0 = 0
 const TUint32 KPp0 = 0x0ae71000, KVbif = 0x0aeb0000;
 enum { EHwRev = 0, EIntr2En = 0x08, EIntr2Status = 0x0c, EIntr2Clear = 0x2c, EIntrEn = 0x10, EIntrStatus = 0x14,
 	EIntrClear = 0x18 };										// MDP top
-const TUint32 KDma0 = 0x0ae25000, KDma1 = 0x0ae27000, KDma2 = 0x0ae29000;
+const TUint32 KDma0 = 0x0ae25000, KDma1 = 0x0ae27000, KDma2 = 0x0ae29000, KVig1 = 0x0ae07000;
 enum { ELayerLm0 = 0, ELayerLm1 = 4, ETop = 0x14, EFlush = 0x18, EStart = 0x1c, EPrepare = 0xd0, ELayerExtLm0 = 0x40,
 	ELayerExt2Lm0 = 0x70, ELayerExt3Lm0 = 0xa0 };
-enum { ESrcSize = 0, ESrcXy = 0x08, EOutSize = 0x0c, EOutXy = 0x10, ESrc0 = 0x14, EStride0 = 0x24, EFormat = 0x30,
+enum { ESrcSize = 0, ESrcXy = 0x08, EOutSize = 0x0c, EOutXy = 0x10, ESrc0 = 0x14, ESrc1 = 0x18, EStride0 = 0x24, EFormat = 0x30,
 	EUnpack = 0x34, EOpMode = 0x38, EPixExtC0 = 0x100, EPixExtC1C2 = 0x110, EPixExtC3 = 0x120, EMultiRect = 0x170 };	// SSPP
 enum { ETeEn = 0, ESyncVsync = 4, EIntCount = 0x14, ERdPtrIrq = 0x20, EWrPtrIrq = 0x24, ELineCount = 0x2c,
 	EAutoRefresh = 0x30 };										// pingpong
@@ -232,9 +235,9 @@ static TBool Known(TUint32 aPhys)							// only the splash or our buffers go out
 // what each pipe and LM_0 are set to (DP3 diagnosis: VIG0's colour blocks vs the DMA pipes)
 static void DumpPipes()
 	{
-	static const TUint32 KBase[4] = { KVig0, KDma0, KDma1, KDma2 };
-	static const char* const KName[4] = { "vig0", "dma0", "dma1", "dma2" };
-	for (TInt i = 0; i < 4; ++i)
+	static const TUint32 KBase[5] = { KVig0, KDma0, KDma1, KDma2, KVig1 };
+	static const char* const KName[5] = { "vig0", "dma0", "dma1", "dma2", "vig1" };
+	for (TInt i = 0; i < 5; ++i)
 		{
 		TUint32 b = KBase[i];
 		A64Mon_Say("%s: fmt %08x unpack %08x op %08x src %08x xy %08x size %08x out %08x at %08x stride %08x cc %08x"
@@ -248,14 +251,18 @@ static void DumpPipes()
 			(TUint32)R(b + 0x124), (TUint32)R(b + 0x128), (TUint32)R(b + EMultiRect), (TUint32)R(b + 0x60),
 			(TUint32)R(b + 0x64), (TUint32)R(b + 0x68), (TUint32)R(b + 0x6c), (TUint32)R(b + 0x134), (TUint32)R(b + 0x130));
 		}
-	// VIG0's own blocks: QSEED3 (+0xa00: version, op mode, then sizes at +0xa40..), the 10-bit CSC (+0x1a00)
-	A64Mon_Say("vig0 scaler: ver %08x op %08x rgb2y %08x phase %08x %08x %08x; sizes src %08x uv %08x dst %08x lut %08x",
-		(TUint32)R(KVig0 + 0xa00), (TUint32)R(KVig0 + 0xa04), (TUint32)R(KVig0 + 0xa08), (TUint32)R(KVig0 + 0xa0c),
-		(TUint32)R(KVig0 + 0xa10), (TUint32)R(KVig0 + 0xa14), (TUint32)R(KVig0 + 0xa40), (TUint32)R(KVig0 + 0xa44),
-		(TUint32)R(KVig0 + 0xa48), (TUint32)R(KVig0 + 0xa4c));
-	A64Mon_Say("vig0 csc: op %08x %08x %08x %08x %08x %08x %08x %08x", (TUint32)R(KVig0 + 0x1a00),
-		(TUint32)R(KVig0 + 0x1a04), (TUint32)R(KVig0 + 0x1a08), (TUint32)R(KVig0 + 0x1a0c), (TUint32)R(KVig0 + 0x1a10),
-		(TUint32)R(KVig0 + 0x1a14), (TUint32)R(KVig0 + 0x1a18), (TUint32)R(KVig0 + 0x1a1c));
+	// the VIG pipes' own blocks: QSEED3 (+0xa00: version, op mode, then sizes at +0xa40..), the 10-bit CSC (+0x1a00)
+	for (TInt k = 0; k < 2; ++k)
+		{
+		TUint32 v = k ? KVig1 : KVig0;
+		A64Mon_Say("vig%d scaler: ver %08x op %08x steps %08x %08x %08x %08x preload %08x; src %08x uv %08x dst %08x"
+			" src1 %08x", k, (TUint32)R(v + 0xa00), (TUint32)R(v + 0xa04), (TUint32)R(v + 0xa10), (TUint32)R(v + 0xa14),
+			(TUint32)R(v + 0xa18), (TUint32)R(v + 0xa1c), (TUint32)R(v + 0xa20), (TUint32)R(v + 0xa40),
+			(TUint32)R(v + 0xa44), (TUint32)R(v + 0xa48), (TUint32)R(v + ESrc1));
+		A64Mon_Say("vig%d csc: op %08x %08x %08x %08x %08x %08x %08x %08x", k, (TUint32)R(v + 0x1a00),
+			(TUint32)R(v + 0x1a04), (TUint32)R(v + 0x1a08), (TUint32)R(v + 0x1a0c), (TUint32)R(v + 0x1a10),
+			(TUint32)R(v + 0x1a14), (TUint32)R(v + 0x1a18), (TUint32)R(v + 0x1a1c));
+		}
 	A64Mon_Say("lm0: op %08x out %08x border %08x %08x; stage 1-4 op/alpha %08x/%08x %08x/%08x %08x/%08x %08x/%08x;"
 		" ctl0 layer %08x ext %08x ext2 %08x", (TUint32)R(KLm0), (TUint32)R(KLm0 + 4), (TUint32)R(KLm0 + 8),
 		(TUint32)R(KLm0 + 0x10), (TUint32)R(KLm0 + 0x20), (TUint32)R(KLm0 + 0x24), (TUint32)R(KLm0 + 0x38),
@@ -491,7 +498,9 @@ TInt NeoDisplayHw_Info(TNeoDisplayHwInfo& aInfo)
 	aInfo.iWidth = KW, aInfo.iHeight = KH, aInfo.iRefreshMilliHz = 60000;
 	// Queue: NeoDisplayHw_Planes only writes registers, so the LDD may arm a queued stack from Isr at pp_done, about
 	// 3 ms before the next latch (rd_ptr/TE; Pixel: rd_ptr 3035 us after pp_done)
-	aInfo.iCaps = KNeoDisplayCapVsyncIrq | KNeoDisplayCapScanout | KNeoDisplayCapPlanes | KNeoDisplayCapQueue;
+	// DP5: a video plane (NV12 and/or scaled) on VIG1
+	aInfo.iCaps = KNeoDisplayCapVsyncIrq | KNeoDisplayCapScanout | KNeoDisplayCapPlanes | KNeoDisplayCapQueue |
+		KNeoDisplayCapVideo;
 	return KErrNone;
 	}
 
@@ -548,19 +557,19 @@ TInt NeoDisplayHw_Restore()									// the splash back; KErrNone once it latched
 // stage order differs from the pipes' order, so planetest shows that the CTL's stage fields set z. Like a flip, the
 // registers are written and one CTL_FLUSH (every pipe, LM_0, the CTL) arms them for the next frame. ABL's CTL_0, LM_0
 // and VIG0 registers are saved at the first commit and written back by NeoDisplayHw_Commit(NULL, 0).
-// shortcut: VIG1 isn't used (its QSEED3 scaler state is unknown) and VIG0 must show a full-screen crop 1:1 (its scaler
-// stays as ABL set it for 1080x2160); program QSEED3 when DP5's video plane needs scaling.
-const TInt KPipes = 4;
-enum { EVig0, EDma0, EDma1, EDma2 };							// pipe ids
-static const TUint32 KPipe[KPipes] = { KVig0, KDma0, KDma1, KDma2 };
-static const TUint32 KPipeFlush[KPipes] = { 1u << 0, 1u << 11, 1u << 12, 1u << 24 };
+// VIG0 must show a full-screen crop 1:1 (its scaler stays as ABL set it for 1080x2160). DP5: a video plane (NV12, or
+// scaled) goes on VIG1, whose QSEED3 and CSC we program (VideoPipe); the other planes take the next of Order's pipes.
+const TInt KPipes = 4;										// planes per stack (Order's pipes)
+enum { EVig0, EDma0, EDma1, EDma2, EVig1 };					// pipe ids
+static const TUint32 KPipe[KPipes + 1] = { KVig0, KDma0, KDma1, KDma2, KVig1 };
+static const TUint32 KPipeFlush[KPipes + 1] = { 1u << 0, 1u << 11, 1u << 12, 1u << 24, 1u << 1 };
 static TUint8 Order[KPipes] = { EVig0, EDma2, EDma1, EDma0 };	// plane i -> pipe; "dpu planetest steps" permutes it
 static TInt LmOp = -1;										// >= 0: LM_OP_MODE's low bits for the planes (steps)
 // VIG0's 10-bit CSC op mode (+0x1a00: bit 0 enable, bit 1 source is YUV). ABL leaves 0x2 (source-YUV without enable),
 // which changes RGB pixels on VIG0 (Pixel, colors: VIG0's black MISR != 0, red = black); Linux writes 0 for RGB
 const TUint32 KVigCsc = KVig0 + 0x1a00;
 static TInt VigCsc = 0;										// < 0: ABL's ("dpu planetest colors" compares)
-const TUint32 KFlushPlanes = 1u << 0 | 1u << 24 | 1u << 12 | 1u << 11 | 1u << 6 | 1u << 17;	// every pipe + LM_0, CTL
+const TUint32 KFlushPlanes = 1u << 0 | 1u << 1 | 1u << 24 | 1u << 12 | 1u << 11 | 1u << 6 | 1u << 17;	// every pipe + LM_0, CTL
 const TUint32 KBorderOut = 1u << 24;							// CTL_LAYER: the border colour (black) under stage 1
 static const TUint16 KBlend[KPipes] = { 0x20, 0x38, 0x50, 0x68 };	// LM_0 stages 1..4: BLEND_OP, +4 CONST_ALPHA
 enum { EFgPixel = 2, EFgMod = 1 << 3, EFgInvMod = 1 << 4, EBgConst = 1 << 8, EBgFgPixel = 2 << 8, EBgInv = 1 << 10,
@@ -611,6 +620,87 @@ static void Blend(TInt aStage, const TNeoDisplayHwPlane& aP)
 
 struct SCommit { const TNeoDisplayHwPlane* iPlanes; TInt iCount; };
 
+// DP5: a plane VIG1 takes (YUV, or a size on screen other than its crop's)
+static TBool IsVideo(const TNeoDisplayHwPlane& aP)
+	{
+	return aP.iFormat == KNeoDisplayFormatNv12 || (aP.iDstWidth && aP.iDstWidth != aP.iSrc.iWidth) ||
+		(aP.iDstHeight && aP.iDstHeight != aP.iSrc.iHeight);
+	}
+
+// each plane's pipe: plane 0 on VIG0, a video plane on VIG1, the rest on Order's next pipes
+static void Assign(const TNeoDisplayHwPlane* aPlanes, TInt aCount, TUint8* aPipe)
+	{
+	for (TInt i = 0, k = 0; i < aCount; ++i)
+		aPipe[i] = i && IsVideo(aPlanes[i]) ? (TUint8)EVig1 : Order[k++];
+	}
+
+// QSEED3 (v1.3, +0xa00) and the 10-bit CSC (+0x1a00), from Linux's dpu_hw_util.c dpu_hw_setup_scaler3 and
+// dpu_hw_csc_setup with dpu_plane.c's defaults: bilinear, no LUTs, no detail enhancer, initial phases 0
+enum { EQsOp = 0xa04, EQsStepYH = 0xa10, EQsStepYV = 0xa14, EQsStepUvH = 0xa18, EQsStepUvV = 0xa1c, EQsPreload = 0xa20,
+	EQsSrcY = 0xa40, EQsSrcUv = 0xa44, EQsDst = 0xa48, EQsInitYH = 0xa90, ECscOp = 0x1a00, ECscMatrix = 0x1a04 };
+const TUint32 KFormatNv12 = 0x0192923f, KUnpackNv12 = 0x0201;	// pseudo-planar 4:2:0, CSC on; Cb then Cr
+const TUint32 KQsPreload = 0x03040304;						// Linux's QSEED3 defaults: 4 horizontal, 3 vertical
+// S15.16 YUV -> RGB, limited range (rows R, G, B; columns Y, Cb, Cr): Linux's dpu_csc10_YUV2RGB_601L and its BT.709
+// counterpart (our numbers: 1.164, 1.793; -0.213, -0.533; 2.112, as Files' yuv.rs)
+static const TUint32 KCsc601[9] = { 0x00012A00, 0, 0x00019880, 0x00012A00, 0xFFFF9B80, 0xFFFF3000, 0x00012A00,
+	0x00020480, 0 };
+static const TUint32 KCsc709[9] = { 0x00012A00, 0, 0x0001CB00, 0x00012A00, 0xFFFFC980, 0xFFFF7780, 0x00012A00,
+	0x00021D00, 0 };
+
+static void VideoPipe(TUint32 aBase, const TNeoDisplayHwPlane& aP)
+	{
+	TBool nv12 = aP.iFormat == KNeoDisplayFormatNv12;
+	TUint32 sw = aP.iSrc.iWidth, sh = aP.iSrc.iHeight, dw = aP.iDstWidth ? aP.iDstWidth : sw;
+	TUint32 dh = aP.iDstHeight ? aP.iDstHeight : sh, sub = nv12 ? 2 : 1;
+	TUint32 src = sh << 16 | sw, uv = (sh / sub) << 16 | (sw / sub);
+	R(aBase + ESrc0) = aP.iPhys;
+	R(aBase + ESrc1) = aP.iPhysUv;
+	R(aBase + EStride0) = nv12 ? aP.iStride << 16 | aP.iStride : aP.iStride;
+	R(aBase + ESrcXy) = (TUint32)aP.iSrc.iY << 16 | aP.iSrc.iX;
+	R(aBase + ESrcSize) = src;
+	R(aBase + EOutSize) = dh << 16 | dw;
+	R(aBase + EOutXy) = (TUint32)aP.iY << 16 | aP.iX;
+	R(aBase + EFormat) = nv12 ? KFormatNv12 : KFormatXrgb;
+	R(aBase + EUnpack) = nv12 ? KUnpackNv12 : KUnpackArgb;
+	R(aBase + EOpMode) = KPeOverride;
+	R(aBase + EMultiRect) = 0;
+	// pixel extension "none" (dpu_plane.c with QSEED3): each component's crop size, chroma's halved for 4:2:0
+	R(aBase + EPixExtC0) = 0, R(aBase + EPixExtC0 + 4) = 0, R(aBase + EPixExtC0 + 8) = src;
+	R(aBase + EPixExtC1C2) = 0, R(aBase + EPixExtC1C2 + 4) = 0, R(aBase + EPixExtC1C2 + 8) = uv;
+	R(aBase + EPixExtC3) = 0, R(aBase + EPixExtC3 + 4) = 0, R(aBase + EPixExtC3 + 8) = src;
+	TUint32 op = 1u << 14;										// 8-bit source (not DX)
+	if (nv12 || sw != dw || sh != dh)
+		{
+		TUint32 yh = (TUint32)(((TUint64)1 << 21) * sw / dw), yv = (TUint32)(((TUint64)1 << 21) * sh / dh);
+		R(aBase + EQsStepYH) = yh & 0xffffff, R(aBase + EQsStepYV) = yv & 0xffffff;
+		R(aBase + EQsStepUvH) = (yh / sub) & 0xffffff, R(aBase + EQsStepUvV) = (yv / sub) & 0xffffff;
+		for (TUint32 k = 0; k < 4; ++k)							// Y_H, Y_V, UV_H, UV_V initial phases
+			R(aBase + EQsInitYH + 4 * k) = 0;
+		R(aBase + EQsPreload) = KQsPreload;
+		R(aBase + EQsSrcY) = sh << 16 | sw;
+		R(aBase + EQsSrcUv) = (sh / sub) << 16 | (sw / sub);
+		R(aBase + EQsDst) = dh << 16 | dw;
+		// enable, Y/RGB bilinear (3 << 16), blend (bit 31); YUV: bit 12 + UV bilinear (3 << 24)
+		op |= 1u | 3u << 16 | 1u << 31 | (nv12 ? 1u << 12 | 3u << 24 : 0);
+		}
+	R(aBase + EQsOp) = op;
+	if (nv12)
+		{
+		const TUint32* m = aP.iFlags & KNeoDisplayPlaneBt709 ? KCsc709 : KCsc601;
+		for (TInt k = 0; k < 4; ++k)							// S15.16 -> S4.9, two per register
+			R(aBase + ECscMatrix + 4 * k) = (m[2 * k] >> 7 & 0x1fff) | (m[2 * k + 1] >> 7 & 0x1fff) << 16;
+		R(aBase + ECscMatrix + 0x10) = m[8] >> 7 & 0x1fff;
+		static const TUint32 KClamp[6] = { 0x40 << 16 | 0x3ac, 0x40 << 16 | 0x3c0, 0x40 << 16 | 0x3c0,	// pre, 10-bit
+			0x3ff, 0x3ff, 0x3ff };									// post
+		for (TInt k = 0; k < 6; ++k)
+			R(aBase + ECscMatrix + 0x14 + 4 * k) = KClamp[k];
+		static const TUint32 KBias[6] = { 0xffc0, 0xfe00, 0xfe00, 0, 0, 0 };	// pre: -64, -512, -512; post: 0
+		for (TInt k = 0; k < 6; ++k)
+			R(aBase + ECscMatrix + 0x2c + 4 * k) = KBias[k];
+		}
+	R(aBase + ECscOp) = nv12 ? 3 : 0;							// enable, source is YUV
+	}
+
 static void ProgramPlanes(TAny* aArg)
 	{
 	const SCommit& c = *(const SCommit*)aArg;
@@ -627,14 +717,20 @@ static void ProgramPlanes(TAny* aArg)
 		return;
 		}
 	TUint32 layer = KBorderOut, ext2 = 0;
+	TUint8 pipe[KPipes];
+	Assign(c.iPlanes, c.iCount, pipe);
 	for (TInt i = 0; i < c.iCount; ++i)
 		{
-		Pipe(KPipe[Order[i]], c.iPlanes[i]);
+		if (pipe[i] == EVig1)
+			VideoPipe(KVig1, c.iPlanes[i]);
+		else
+			Pipe(KPipe[pipe[i]], c.iPlanes[i]);
 		Blend(i, c.iPlanes[i]);
 		TUint32 v = i + 2;										// stage i + 1; a field holds stage + 1 (1: the base)
-		switch (Order[i])
+		switch (pipe[i])
 			{
 		case EVig0: layer |= v; break;						// VIG0 bits 0-2
+		case EVig1: layer |= v << 3; break;					// VIG1 bits 3-5
 		case EDma0: layer |= v << 18; break;					// DMA0 bits 18-20
 		case EDma1: layer |= v << 21; break;					// DMA1 bits 21-23
 		default: ext2 |= v; break;							// DMA2: CTL_LAYER_EXT2 bits 0-3
@@ -648,12 +744,32 @@ static void ProgramPlanes(TAny* aArg)
 static TBool Valid(const TNeoDisplayHwPlane& aP, TInt aIndex)
 	{
 	const TNeoDisplayRect& s = aP.iSrc;
-	if ((aP.iFormat != KNeoDisplayFormatXrgb8888 && aP.iFormat != KNeoDisplayFormatArgb8888) || aP.iAlpha > 255 ||
-		(aP.iStride & 3) || aP.iStride > 0xffff || s.iWidth <= 0 || s.iHeight <= 0 || s.iX < 0 || s.iY < 0 ||
-		s.iX + s.iWidth > (TInt)aP.iStride / 4 || s.iY + s.iHeight > 0xffff || aP.iX < 0 || aP.iY < 0 ||
-		aP.iX + s.iWidth > KW || aP.iY + s.iHeight > KH)
+	TBool nv12 = aP.iFormat == KNeoDisplayFormatNv12;
+	TInt dw = aP.iDstWidth ? aP.iDstWidth : s.iWidth, dh = aP.iDstHeight ? aP.iDstHeight : s.iHeight;
+	if ((aP.iFormat != KNeoDisplayFormatXrgb8888 && aP.iFormat != KNeoDisplayFormatArgb8888 && !nv12) ||
+		aP.iAlpha > 255 || (aP.iStride & 3) || aP.iStride > 0xffff ||
+		!NeoDisplay_Fits(s.iX, s.iWidth, aP.iStride / (nv12 ? 1 : 4)) || !NeoDisplay_Fits(s.iY, s.iHeight, 0xffff) ||
+		!NeoDisplay_Fits(aP.iX, dw, KW) || !NeoDisplay_Fits(aP.iY, dh, KH))
+		return EFalse;
+	// DP5: VIG1 scales 1/4 .. 20 (Linux's catalog: max_downscale 4, max_upscale 20) and takes 2560-pixel lines; opaque
+	// only (VideoPipe fetches XRGB, Blend would read ARGB's per-pixel alpha). Sizes are bounded above: no overflow
+	if (IsVideo(aP) && (!aIndex || aP.iFormat == KNeoDisplayFormatArgb8888 || s.iWidth > 2560 || s.iWidth > 4 * dw ||
+			s.iHeight > 4 * dh || dw > 20 * s.iWidth ||
+			dh > 20 * s.iHeight || (nv12 && ((s.iX | s.iY | s.iWidth | s.iHeight) & 1))))
 		return EFalse;
 	return aIndex || (s.iWidth == KW && s.iHeight == KH && aP.iX == 0 && aP.iY == 0);	// VIG0: the whole screen
+	}
+
+static TInt ValidStack(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
+	{
+	TInt videos = 0;
+	for (TInt i = 0; i < aCount; ++i)
+		{
+		if (!Valid(aPlanes[i], i))
+			return KErrArgument;
+		videos += i && IsVideo(aPlanes[i]);
+		}
+	return videos > 1 ? KErrArgument : KErrNone;				// one VIG1
 	}
 
 static void SaveAbl()											// ABL's mixer, once, before the first stack
@@ -672,12 +788,19 @@ static void SaveAbl()											// ABL's mixer, once, before the first stack
 
 // flush LM_0, the CTL and only the pipes a stack of aCount planes uses (VIG0 for ABL's setup): a pipe dropped from the
 // mixer never takes its flush bit, which then blocks every later commit (Pixel: FLUSH stuck at the DMA bits)
-static TUint32 FlushMask(TInt aCount)
+static TUint32 FlushMask(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	{
 	TUint32 mask = 1u << 6 | 1u << 17 | KPipeFlush[EVig0];
+	TUint8 pipe[KPipes];
+	Assign(aPlanes, aCount, pipe);
 	for (TInt i = 1; i < aCount; ++i)
-		mask |= KPipeFlush[Order[i]];
+		mask |= KPipeFlush[pipe[i]];
 	return mask;
+	}
+
+TInt NeoDisplayHw_Check(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
+	{
+	return aCount < 1 || aCount > KPipes ? KErrArgument : ValidStack(aPlanes, aCount);
 	}
 
 // DP4: the LDD's stack, armed for the next autorefresh frame like a Present (no wait: NeoDisplay_Frame reports the
@@ -687,15 +810,12 @@ TInt NeoDisplayHw_Planes(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 	{
 	if (Pipeline() != KErrNone)
 		return KErrNotReady;
-	if (aCount < 1 || aCount > KPipes)
+	if (aCount < 1 || aCount > KPipes || ValidStack(aPlanes, aCount) != KErrNone)
 		return KErrArgument;
-	for (TInt i = 0; i < aCount; ++i)
-		if (!Valid(aPlanes[i], i))
-			return KErrArgument;
 	SaveAbl();
 	SCommit c = { aPlanes, aCount };
 	ProgramPlanes(&c);
-	Ctl(0, EFlush) = FlushMask(aCount);
+	Ctl(0, EFlush) = FlushMask(aPlanes, aCount);
 	Driven = ETrue;
 	return KErrNone;
 	}
@@ -709,7 +829,7 @@ static TUint32 UnstackPlanes()
 	SCommit c = { NULL, 0 };
 	ProgramPlanes(&c);
 	Abl.iSaved = EFalse;
-	return FlushMask(0);
+	return FlushMask(NULL, 0);
 	}
 
 TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
@@ -718,14 +838,13 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount)
 		return KErrNotReady;
 	if (aCount < 0 || aCount > KPipes || (!aCount && !Abl.iSaved))
 		return aCount ? KErrArgument : KErrNone;
-	for (TInt i = 0; i < aCount; ++i)
-		if (!Valid(aPlanes[i], i))
-			return KErrArgument;
+	if (ValidStack(aPlanes, aCount) != KErrNone)
+		return KErrArgument;
 	SFlip f = { 0, 0, 0, 0 };
 	if ((Ctl(0, EFlush) & KFlushPlanes) && WaitLatch(KFlushPlanes, f) != KErrNone)	// an earlier flush still pending
 		return KErrTimedOut;
 	SaveAbl();
-	TUint32 mask = FlushMask(aCount);
+	TUint32 mask = FlushMask(aPlanes, aCount);
 	R(KTop + EIntrClear) = KUnderrun;							// Signature reports an underrun since this commit
 	SCommit c = { aPlanes, aCount };
 	TInt r = Latch(ProgramPlanes, &c, CommitKick, mask, f);
@@ -836,6 +955,12 @@ void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		}
 	if (Eq(aArg[1], "irq"))
 		IrqProbe(aArgc, aArg, aNum);
+	else if (Eq(aArg[1], "pipes"))								// DP5: read-only, also while NeoDisplay drives
+		{
+		DumpPipes();
+		A64Mon_Say("dpu pipes: flush %08x, underruns %d, VBIF errors %08x %08x", (TUint32)Ctl(0, EFlush), Underruns,
+			(TUint32)R(KVbif + EXinPndErr), (TUint32)R(KVbif + EXinSrcErr));
+		}
 	else if (Eq(aArg[1], "vsynctest") || Eq(aArg[1], "presenttest"))
 		NeoDisplay_Monitor(aArgc, aArg, aNum);
 	else if ((IrqUsers || Driven) && !Eq(aArg[1], "buf"))
@@ -866,6 +991,6 @@ void Dpu_Monitor(TInt aArgc, const TPtrC8* aArg, const TUint64* aNum)
 		CommitKick = EFalse;
 		}
 	else
-		A64Mon_Say("dpu [irq [src <bit>] | vsynctest | presenttest [n] | buf <n> | flip <phys> [kick] [mask <hex>] | misr"
-			" | fliptest [kick] | planetest [kick] [steps | colors] [secs]]");
+		A64Mon_Say("dpu [irq [src <bit>] | pipes | vsynctest | presenttest [n] | buf <n> | flip <phys> [kick] [mask <hex>]"
+			" | misr | fliptest [kick] | planetest [kick] [steps | colors] [secs]]");
 	}

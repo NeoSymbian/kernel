@@ -30,6 +30,8 @@ struct TNeoDisplayHwPlane
 	TInt32 iX, iY;											// where the crop's top left goes on the screen
 	TUint32 iAlpha;											// plane alpha, 0..255
 	TUint32 iFlags;
+	TPhysAddr iPhysUv;										// DP5, NV12: the Cb Cr plane's first byte (iStride per line)
+	TInt32 iDstWidth, iDstHeight;							// DP5: the size on screen (0, 0: the crop's)
 	};
 // thread context, the caller owns the screen (not while the LDD's channel is open); aCount 0: the boot framebuffer
 // back as the board found it. KErrArgument: a plane off the screen or a bad format
@@ -38,6 +40,14 @@ TInt NeoDisplayHw_Commit(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
 // a buffer (NeoDisplay_Frame's aLatched says when it is on screen). The board sets KNeoDisplayCapPlanes in its Info
 // when it has this. KErrArgument: a plane the board can't show; KErrNotReady: not its pipeline
 TInt NeoDisplayHw_Planes(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
+// DP5, any context, no side effects: KErrNone if NeoDisplayHw_Planes would take this stack (the LDD checks before it
+// queues one, so a queued stack never fails at the frame boundary), else KErrArgument
+TInt NeoDisplayHw_Check(const TNeoDisplayHwPlane* aPlanes, TInt aCount);
+// [aPos, aPos + aLen) inside [0, aMax), without the sum (a user's iX + iWidth can wrap past KMaxTInt)
+inline TBool NeoDisplay_Fits(TInt aPos, TInt aLen, TInt aMax)
+	{
+	return aPos >= 0 && aLen > 0 && aLen <= aMax && aPos <= aMax - aLen;
+	}
 // thread context: what the screen shows now, as three words: [0] and [1] the picture twice (bonito: LM_0's MISR CRC
 // over two frames; virt: a hash of the framebuffer), equal pictures give equal words; [2] health since the last commit
 // (bonito: bit 0 an INTF_1 underrun, bits 1/2 VBIF pending/source errors, bit 3 the MISR not done; virt: 0)
@@ -54,6 +64,11 @@ TInt NeoDisplayHw_Option(TInt aKey, TInt aValue);
 // and (s*a' + d*(256-a')) >> 8, 3 the same + 128 before the shift
 void NeoDisplay_Compose(TUint32* aDst, TUint32 aStride, TInt aWidth, TInt aHeight, const TNeoDisplayHwPlane* aPlanes,
 	TInt aCount, TInt aRound);
+
+// the monitor's "shot" (thread context): each line of the screen as the display shows it, XRGB, top first, composed by
+// the CPU from the last plane stack armed; KErrNotFound when no channel drives the display (the boot framebuffer shows)
+typedef void (*TNeoDisplayShotLine)(const TUint32* aRow, TInt aY, TInt aWidth, TInt aHeight, TAny* aArg);
+TInt NeoDisplay_Shot(TNeoDisplayShotLine aLine, TAny* aArg);
 
 // from the board, interrupt or thread context: a frame boundary at aTimestamp (NKern::Timestamp), aLatched = the last
 // NeoDisplayHw_Present is the one on screen

@@ -28,7 +28,8 @@ _LIT(KNeoDisplayName, "NeoDisplay");
 enum TNeoDisplayControl
 	{
 	ENeoDisplayGetInfo = 1,									// TNeoDisplayInfo (out)
-	ENeoDisplayBufferAlloc,									// TNeoDisplayBuffer: in iFormat (0 = the display's), out the rest
+	ENeoDisplayBufferAlloc,									// TNeoDisplayBuffer: in iFormat (0 = the display's), iStride, iHeight,
+															// iFlags; out the rest
 	ENeoDisplayBufferImport,								// TNeoDisplayBuffer: in iChunk, iOffset, iStride, iFormat; out iId,
 															// iSize. The chunk (any process's shared chunk, e.g. a GPU buffer
 															// from ENeoGpuGemExport) must be physically contiguous over
@@ -38,7 +39,8 @@ enum TNeoDisplayControl
 															// the last Present isn't on screen yet
 	ENeoDisplayGetFrame,									// TNeoDisplayFrame (out): the last frame boundary, the serial shown
 	ENeoDisplayCommit,										// DP4, with KNeoDisplayCapPlanes: TNeoDisplayCommit: in iCount, iPlanes;
-															// out iSerial. A plane stack instead of one buffer, shown and
+															// out iSerial. a2 = the caller's sizeof(TNeoDisplayPlane): 0 is
+															// DP4's (no iDstWidth/iDstHeight). A plane stack instead of one buffer, shown and
 															// counted like a Present (the same serials; KErrNotReady while the
 															// last Present or Commit isn't on screen, with the iClean
 															// rectangles already cleaned: retry with them empty). The next Present after
@@ -60,8 +62,11 @@ enum TNeoDisplayRequest
 	};
 const TUint KNeoDisplayCancelVsync = 1, KNeoDisplayCancelPresented = 2;	// DoCancel mask bits
 
-const TInt KNeoDisplayMaxBuffers = 8;						// allocated + imported, per channel (3 before DP4)
+const TInt KNeoDisplayMaxBuffers = 12;						// allocated + imported, per channel (3 before DP4, 8 before DP5)
 const TUint32 KNeoDisplayFormatXrgb8888 = 0x34325258;		// DRM fourcc 'XR24': 32 bpp, B G R x in memory; v1's only format
+// DP5, with KNeoDisplayCapVideo: DRM fourcc 'NV12', 8-bit 4:2:0: iHeight lines of Y (iStride bytes each), then
+// iHeight / 2 lines of interleaved Cb Cr (iStride bytes each) right after them
+const TUint32 KNeoDisplayFormatNv12 = 0x3231564e;
 
 // TNeoDisplayInfo iCaps
 const TUint32 KNeoDisplayCapVsyncIrq = 0x1;					// frame boundaries come from the display (else a timer: QEMU virt)
@@ -70,6 +75,8 @@ const TUint32 KNeoDisplayCapImport = 0x4;					// ENeoDisplayBufferImport works
 const TUint32 KNeoDisplayCapPlanes = 0x8;					// ENeoDisplayCommit works (DP4), up to iPlanes planes
 const TUint32 KNeoDisplayCapCleanFirst = 0x10;				// a Commit's KErrNotReady has cleaned its iClean (dp4-miss)
 const TUint32 KNeoDisplayCapQueue = 0x20;					// a Commit can queue behind the one in flight (dp4-miss)
+const TUint32 KNeoDisplayCapVideo = 0x40;					// DP5: one plane of a Commit (not plane 0) may be NV12 and/or scaled
+															// (iDstWidth/iDstHeight): bonito's VIG1, QSEED3 bilinear + CSC
 
 struct TNeoDisplayInfo
 	{
@@ -88,12 +95,16 @@ struct TNeoDisplayBuffer
 	TInt32 iChunk;											// a chunk handle in the caller's process (alloc: out, import: in)
 	TUint32 iOffset;										// the first pixel's offset in the chunk (alloc: 0)
 	TUint32 iStride;										// bytes per line, >= width * 4, a multiple of 4 (alloc: in, 0 =
-															// width * 4; a kernel before GX8 ignores it: read it back)
-	TUint32 iSize;											// bytes the display reads: iStride * height
+															// width * 4; a kernel before GX8 ignores it: read it back). With
+															// iHeight != 0 (DP5) any multiple of 4 (NV12: of 64), <= 64 KB
+	TUint32 iSize;											// bytes the display reads: iStride * height (NV12: * 3 / 2)
 	TUint32 iFormat;
-	TUint32 iFlags;											// 0 in v1
-	TUint32 iPad;
+	TUint32 iFlags;											// in: KNeoDisplayBufferWc (alloc); out: as allocated
+	TUint32 iHeight;										// DP5, in: the buffer's lines, 0 = the screen's (NV12: even, not 0);
+															// out: its lines (0 from a kernel before DP5: the screen's)
 	};
+const TUint32 KNeoDisplayBufferWc = 0x1;					// DP5 alloc: mapped write-combined (no caches: Commit's iClean isn't
+															// needed, the CPU writes reach memory as they are; slow to read)
 
 struct TNeoDisplayRect { TInt32 iX, iY, iWidth, iHeight; };	// iWidth or iHeight 0: the whole buffer
 
@@ -114,23 +125,29 @@ struct TNeoDisplayFrame
 	TUint32 iPad;											// out: iFrame's low 32 bits when iSerial was reported on screen
 	};
 
-// DP4: planes. A commit replaces the whole stack, bottom plane first. No scaling: a plane shows its crop 1:1 at
-// (iX, iY), inside the screen. Plane 0 covers the whole screen (crop = the screen's size, at 0, 0; bonito: VIG0, the
-// others go to the DMA pipes). Opaque formats blend by the plane alpha; ARGB by its pixels' alpha too.
+// DP4: planes. A commit replaces the whole stack, bottom plane first. A plane shows its crop at (iX, iY), inside the
+// screen: 1:1, or (DP5, KNeoDisplayCapVideo) scaled to iDstWidth x iDstHeight. Plane 0 covers the whole screen (crop
+// = the screen's size, at 0, 0; bonito: VIG0, the others go to the DMA pipes, a video plane to VIG1). Opaque formats
+// blend by the plane alpha; ARGB by its pixels' alpha too. A video plane (NV12 or scaled; one per stack): an NV12
+// crop's x, y, width and height are even; bonito scales by 1/4 to 20.
 const TInt KNeoDisplayMaxPlanes = 4;
 const TUint32 KNeoDisplayFormatArgb8888 = 0x34325241;		// DRM fourcc 'AR24': B G R A in memory
 const TUint32 KNeoDisplayPlanePremultiplied = 0x1;			// iFlags: ARGB colours already multiplied by their alpha
+const TUint32 KNeoDisplayPlaneBt709 = 0x2;					// iFlags (NV12): BT.709 limited range (else BT.601 limited range)
 struct TNeoDisplayPlane
 	{
 	TUint32 iBuffer;										// a buffer id
-	TUint32 iFormat;										// KNeoDisplayFormatXrgb8888 or KNeoDisplayFormatArgb8888
+	TUint32 iFormat;										// KNeoDisplayFormatXrgb8888, KNeoDisplayFormatArgb8888 or (DP5)
+															// KNeoDisplayFormatNv12 (the buffer's format)
 	TNeoDisplayRect iSrc;									// the crop, in buffer pixels (no "whole buffer" shorthand)
 	TInt32 iX, iY;											// where the crop's top left goes on the screen
 	TUint32 iAlpha;											// plane alpha, 0..255
 	TUint32 iFlags;
 	TNeoDisplayRect iClean;									// what the CPU wrote into this buffer since it was last
 															// shown (buffer pixels; cleaned from the caches first, as a
-															// Present's damage); iWidth or iHeight 0: nothing
+															// Present's damage; NV12: its rows of both planes); iWidth or
+															// iHeight 0: nothing
+	TInt32 iDstWidth, iDstHeight;							// DP5 (a2 != 0): the size on screen; 0, 0: the crop's (no scaling)
 	};
 
 struct TNeoDisplayCommit

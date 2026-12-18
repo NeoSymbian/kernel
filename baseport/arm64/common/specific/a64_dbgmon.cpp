@@ -450,8 +450,25 @@ static void Post(TRawEvent::TType aType, TInt aX, TInt aY)
 	Kern::AddEvent(e);
 	}
 
+// the screen as the display shows it (d_display.cpp; weak: no display LDD on this board)
+typedef void (*TShotLine)(const TUint32*, TInt, TInt, TInt, TAny*);
+__attribute__((weak)) TInt NeoDisplay_Shot(TShotLine, TAny*) { return KErrNotSupported; }
+
+static void ShotLine(const TUint32* aRow, TInt aY, TInt aW, TInt aH, TAny*)
+	{
+	if (!aY)
+		{
+		TBuf8<40> h;
+		Fmt(h, "SHOT %d %d\n", aW, aH);
+		Write(h.Ptr(), h.Length());
+		}
+	Write(aRow, aW * 4);
+	}
+
 static void Shot()
 	{
+	if (NeoDisplay_Shot(ShotLine, NULL) == KErrNone)			// the display's planes (DP4+), else the boot framebuffer
+		return;
 	TLinAddr fb = A64_FbLinear();
 	if (!fb)
 		{

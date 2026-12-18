@@ -65,6 +65,11 @@ TInt NeoDisplayHw_Option(TInt aKey, TInt aValue);
 void NeoDisplay_Compose(TUint32* aDst, TUint32 aStride, TInt aWidth, TInt aHeight, const TNeoDisplayHwPlane* aPlanes,
 	TInt aCount, TInt aRound);
 
+// the monitor's "shot" (thread context): each line of the screen as the display shows it, XRGB, top first, composed by
+// the CPU from the last plane stack armed; KErrNotFound when no channel drives the display (the boot framebuffer shows)
+typedef void (*TNeoDisplayShotLine)(const TUint32* aRow, TInt aY, TInt aWidth, TInt aHeight, TAny* aArg);
+TInt NeoDisplay_Shot(TNeoDisplayShotLine aLine, TAny* aArg);
+
 // from the board, interrupt or thread context: a frame boundary at aTimestamp (NKern::Timestamp), aLatched = the last
 // NeoDisplayHw_Present is the one on screen
 void NeoDisplay_Frame(TUint64 aTimestamp, TBool aLatched);

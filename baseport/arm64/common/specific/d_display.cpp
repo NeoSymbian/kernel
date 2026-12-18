@@ -41,6 +41,17 @@ static TUint32 ShownFrame;										// Frames when Shown was reported (dp4-miss)
 static TUint32 Queued, QueuedBufs, QueuedCount, QueueErrors;
 static TNeoDisplayHwPlane QueuedHw[KNeoDisplayMaxPlanes];
 static SWaiter VsyncW, PresentedW;
+// the monitor's "shot": the last stack armed (TheLock): its planes and their buffers' ids; 0 planes: the boot framebuffer
+static TNeoDisplayHwPlane ScreenHw[KNeoDisplayMaxPlanes];
+static TUint8 ScreenBuf[KNeoDisplayMaxPlanes];
+static TInt ScreenCount;
+
+static void Remember(const TNeoDisplayHwPlane* aHw, const TUint8* aBuf, TInt aCount)
+	{
+	memcpy(ScreenHw, aHw, aCount * sizeof(aHw[0]));
+	memcpy(ScreenBuf, aBuf, aCount);
+	ScreenCount = aCount;
+	}
 struct STest { TBool iOn; TInt iN; TUint64 iLast, iMin, iMax, iSum; TInt iOff; };	// vsynctest's intervals
 static STest Test;
 
@@ -356,6 +367,9 @@ static TInt PresentLocked(TUint32 aId, TNeoDisplayRect aD, TUint32& aSerial)
 		}
 	else
 		NeoDisplayHw_Present(b.iPhys, b.iKern, b.iStride, aD);
+	TNeoDisplayHwPlane shown = { b.iPhys, b.iKern, b.iStride, KNeoDisplayFormatXrgb8888, { 0, 0, w, h }, 0, 0, 255, 0 };
+	TUint8 id = (TUint8)aId;
+	Remember(&shown, &id, 1);
 	Armed(1u << aId, aSerial);
 	return KErrNone;
 	}
@@ -368,6 +382,7 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 	if (aC.iCount < 1 || aC.iCount > (TUint32)KNeoDisplayMaxPlanes)
 		return KErrArgument;
 	TNeoDisplayHwPlane hw[KNeoDisplayMaxPlanes];
+	TUint8 ids[KNeoDisplayMaxPlanes];
 	memclr(hw, sizeof(hw));
 	TUint32 bufs = 0;
 	TInt w = Hw.iWidth, h = Hw.iHeight, videos = 0;
@@ -399,6 +414,7 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 		hw[i].iPhysUv = nv12 ? b.iPhys + b.iStride * b.iHeight : 0;
 		hw[i].iDstWidth = dw, hw[i].iDstHeight = dh;
 		bufs |= 1u << p.iBuffer;
+		ids[i] = (TUint8)p.iBuffer;
 		}
 	if (NeoDisplayHw_Check(hw, aC.iCount) != KErrNone)			// the board's limits (scaling, line length) too
 		return KErrArgument;
@@ -432,6 +448,7 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 	if (queue)
 		{
 		Stacked = ETrue;
+		Remember(hw, ids, aC.iCount);
 		return KErrNone;
 		}
 	if (busy)
@@ -440,6 +457,7 @@ static TInt CommitLocked(TNeoDisplayCommit& aC)
 	if (r != KErrNone)
 		return r;
 	Stacked = ETrue;
+	Remember(hw, ids, aC.iCount);
 	Armed(bufs, aC.iSerial);
 	return KErrNone;
 	}
@@ -468,6 +486,7 @@ static void CloseLocked()
 	Serial = Pending = Shown = 0, PendingBufs = ShownBufs = 0;		// the next owner's serials start at 1
 	Stacked = EFalse;
 	__SPIN_UNLOCK_IRQRESTORE(FrameLock, irq);
+	ScreenCount = 0;
 	for (TInt i = 0; i < KNeoDisplayMaxBuffers; ++i)
 		if (Bufs[i].iChunk)
 			{
@@ -868,6 +887,62 @@ void NeoDisplay_Compose(TUint32* aDst, TUint32 aStride, TInt aWidth, TInt aHeigh
 				d[x] = Over(s[x], d[x], p, aRound);
 			}
 		}
+	}
+
+// ---- the monitor's "shot": the screen as the display shows it, from the last stack armed, composed by the CPU a line
+// at a time (nearest-pixel scaling, NV12 converted), under TheLock so no buffer goes while it is read
+
+static TUint32 Yuv(TInt aY, TInt aU, TInt aV, TBool a709)		// limited range, as Files' yuv.rs
+	{
+	TInt c = 298 * (aY - 16) + 128, d = aU - 128, e = aV - 128;
+	TInt rgb[3] = { (c + (a709 ? 459 : 409) * e) >> 8, (c - (a709 ? 55 : 100) * d - (a709 ? 136 : 208) * e) >> 8,
+		(c + (a709 ? 541 : 516) * d) >> 8 };
+	TUint32 out = 0xff000000;
+	for (TInt k = 0; k < 3; ++k)
+		out |= (TUint32)(rgb[k] < 0 ? 0 : rgb[k] > 255 ? 255 : rgb[k]) << (16 - 8 * k);
+	return out;
+	}
+
+TInt NeoDisplay_Shot(TNeoDisplayShotLine aLine, TAny* aArg)
+	{
+	if (!TheLock)
+		return KErrNotFound;
+	NKern::ThreadEnterCS();
+	Kern::MutexWait(*TheLock);
+	TInt w = Hw.iWidth, h = Hw.iHeight, n = ScreenCount;
+	for (TInt i = 0; i < n; ++i)
+		if (!Bufs[ScreenBuf[i]].iChunk || Bufs[ScreenBuf[i]].iKern != ScreenHw[i].iKern)
+			n = 0;												// a buffer gone since (no channel now)
+	TUint32* row = n ? (TUint32*)Kern::Alloc(w * 4) : NULL;
+	TInt r = !n ? KErrNotFound : row ? KErrNone : KErrNoMemory;
+	for (TInt y = 0; r == KErrNone && y < h; ++y)
+		{
+		for (TInt x = 0; x < w; ++x)
+			row[x] = 0xff000000;
+		for (TInt i = 0; i < n; ++i)
+			{
+			const TNeoDisplayHwPlane& p = ScreenHw[i];
+			TInt dw = p.iDstWidth ? p.iDstWidth : p.iSrc.iWidth, dh = p.iDstHeight ? p.iDstHeight : p.iSrc.iHeight;
+			if (y < p.iY || y >= p.iY + dh)
+				continue;
+			TBool nv12 = p.iFormat == KNeoDisplayFormatNv12;
+			TInt sy = p.iSrc.iY + (TInt)((TInt64)(y - p.iY) * p.iSrc.iHeight / dh);
+			const TUint8* line = (const TUint8*)p.iKern + sy * p.iStride;
+			const TUint8* uv = nv12 ? (const TUint8*)p.iKern + (p.iPhysUv - p.iPhys) + (sy / 2) * p.iStride : NULL;
+			for (TInt x = Max(p.iX, 0), x1 = Min(p.iX + dw, w); x < x1; ++x)
+				{
+				TInt sx = p.iSrc.iX + (TInt)((TInt64)(x - p.iX) * p.iSrc.iWidth / dw);
+				TUint32 s = nv12 ? Yuv(line[sx], uv[sx & ~1], uv[sx | 1], p.iFlags & KNeoDisplayPlaneBt709) :
+					((const TUint32*)line)[sx];
+				row[x] = Over(s, row[x], p, 0);
+				}
+			}
+		aLine(row, y, w, h, aArg);
+		}
+	Kern::Free(row);
+	Kern::MutexSignal(*TheLock);
+	NKern::ThreadLeaveCS();
+	return r;
 	}
 
 // ---- DP3's planetest: a 4-plane commit against the CPU's picture of it, shown as one plane

@@ -552,21 +552,21 @@ static TInt Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, 
 		if ((r = PowerOn()) != KErrNone)
 			return r;
 		if ((r = Pas_Begin(KPasVenus, aData, aLen, KVenusPhys, KVenusSize)) != KErrNone)
-			return Fail(r, "pas begin");						// KErrInUse: another PAS load (the ADSP) runs
+			return Fail(r, "pas begin");						// KErrInUse: TZ kept refusing beside another load
 		return KErrNone;
 	case 1:
 		if (Step != 1 || Error)
 			return KErrNotReady;
-		if ((r = Pas_Segment(aSegment, aOffset, aData, aLen)) != KErrNone)
+		if ((r = Pas_Segment(KPasVenus, aSegment, aOffset, aData, aLen)) != KErrNone)
 			{
-			Pas_Abort();
+			Pas_Abort(KPasVenus);
 			return Fail(r, "pas segment");
 			}
 		return KErrNone;
 	case 2:
 		if (Step != 1 || Error)
 			return KErrNotReady;
-		if ((r = Pas_End()) != KErrNone)
+		if ((r = Pas_End(KPasVenus)) != KErrNone)
 			return Fail(r, "auth_and_reset");
 		if ((r = ProtectVideo()) != KErrNone)
 			{
@@ -582,7 +582,7 @@ static TInt Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, 
 		// a failed step already let go of the loader (Pas_Begin/Pas_End/Fail paths); a load half-way still owns it
 		r = KErrNone;
 		if (Step == 1 && !Error)
-			Pas_Abort();
+			Pas_Abort(KPasVenus);
 		else if (Step == 2)
 			r = Pas_Shutdown(KPasVenus);
 		Kern::Printf("[venus] stop: PAS shutdown (step %d) -> %d", Step, r);

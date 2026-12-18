@@ -2,8 +2,8 @@
 //
 // qcom_pas.cpp -- TrustZone's peripheral authentication service (PAS): the firmware's metadata to TZ (init_image),
 // the carve-out declared (mem_setup, for relocatable images), the segments copied in, then auth_and_reset. Used for
-// IPA's GSI firmware (telephony C5b, PAS 15, one image in memory) and the ADSP (C6, PAS 1, 17 MB streamed segment
-// by segment from HWHUB: Pas_Begin, Pas_Segment..., Pas_End).
+// IPA's GSI firmware (telephony C5b, PAS 15, one image in memory), the ADSP (C6, PAS 1, 17 MB streamed segment
+// by segment from HWHUB: Pas_Begin, Pas_Segment..., Pas_End), Venus (PAS 9) and the GPU's zap (PAS 13).
 // Written from the sequence in Linux drivers/soc/qcom/mdt_loader.c (__qcom_mdt_load) and qcom_scm.c (the PIL calls:
 // SCM service 2, init_image 1, mem_setup 2, auth_and_reset 5, is_supported 7).
 #include <kernel/kern_priv.h>
@@ -50,17 +50,43 @@ static TInt Pil(TUint aCmd, TUint32 aArgInfo, const TUint64* aArgs, TInt aCount,
 	return r;
 	}
 
-// one load at a time (IPA at HWHUB's start, the ADSP later): the program headers and where the image goes
-static struct
+// one load per peripheral, several peripherals at once (as Linux, which loads its remoteprocs in parallel): the GPU's
+// zap must not wait for the ADSP's 17 MB stream from HWHUB (GX11 start: ~10 s lost at boot). TZ's calls themselves
+// are one at a time (Scm_Call's lock). A slot is claimed and found under SlotLock; only its owner fills and frees it.
+struct SLoad
 	{
-	volatile TUint32 iBusy;								// claimed atomically: IPA and the ADSP (both HWHUB's) may load on two CPUs
-	TUint32 iPas, iBase, iPhys, iSize, iPhnum;
+	TUint32 iPas;										// KNoPas: free
+	TUint32 iBase, iPhys, iSize, iPhnum;
 	SPhdr iPh[32];
-	} L;
+	};
+const TUint32 KNoPas = 0xffffffff;
+static SLoad Slots[4] = { { KNoPas }, { KNoPas }, { KNoPas }, { KNoPas } };
+static NFastMutex SlotLock;
 
-static void Done() { __e32_atomic_store_rel32(&L.iBusy, 0); }
+static SLoad* Find(TUint32 aPas)
+	{
+	for (TUint i = 0; i < sizeof(Slots) / sizeof(Slots[0]); ++i)
+		if (Slots[i].iPas == aPas)
+			return &Slots[i];
+	return NULL;
+	}
 
-static TInt Begin(TUint32 aPas, const TUint8* aMdt, TUint32 aMdtLen, TUint32 aPhys, TUint32 aSize)
+static TInt Busy()										// loads in flight
+	{
+	TInt n = 0;
+	for (TUint i = 0; i < sizeof(Slots) / sizeof(Slots[0]); ++i)
+		n += Slots[i].iPas != KNoPas;
+	return n;
+	}
+
+static void Done(SLoad* aL)
+	{
+	NKern::FMWait(&SlotLock);
+	aL->iPas = KNoPas;
+	NKern::FMSignal(&SlotLock);
+	}
+
+static TInt Begin(SLoad& L, TUint32 aPas, const TUint8* aMdt, TUint32 aMdtLen, TUint32 aPhys, TUint32 aSize)
 	{
 	if (aMdtLen < 0x34 || memcompare(aMdt, 4, (const TUint8*)"\x7f" "ELF", 4) != 0)
 		return KErrCorrupt;
@@ -128,24 +154,33 @@ static TInt Begin(TUint32 aPas, const TUint8* aMdt, TUint32 aMdtLen, TUint32 aPh
 	return KErrNone;
 	}
 
-const TInt KBusyPolls = 100;								// 10 s: the ADSP streams its segments from HWHUB
+const TInt KBusyPolls = 100;								// 10 s: the same peripheral's load, or TZ refusing during another
 
 TInt Pas_Begin(TUint32 aPas, const TUint8* aMdt, TUint32 aMdtLen, TUint32 aPhys, TUint32 aSize)
 	{
-	// another load is waited out (the GPU's zap, the ADSP, IPA and Venus may all load at boot since the GPU auto-start)
-	TUint32 idle = 0;
-	for (TInt i = 0; !__e32_atomic_cas_ord32(&L.iBusy, &idle, 1); ++i)
+	for (TInt i = 0; ; ++i)
 		{
+		NKern::FMWait(&SlotLock);
+		SLoad* l = Find(aPas) ? NULL : Find(KNoPas);	// the same peripheral twice (or all slots taken) waits
+		if (l)
+			l->iPas = aPas;
+		TInt others = Busy() - (l != NULL);
+		NKern::FMSignal(&SlotLock);
+		TInt r = KErrInUse;
+		if (l)
+			{
+			if ((r = Begin(*l, aPas, aMdt, aMdtLen, aPhys, aSize)) == KErrNone)
+				return KErrNone;
+			Done(l);
+			if (!others)
+				return r;									// alone and refused: a real error
+			if (!i)
+				Kern::Printf("[pas] %d: refused while %d other loads run: again until they end", aPas, others);
+			}
 		if (i == KBusyPolls)
 			return KErrInUse;
-		idle = 0;
 		NKern::Sleep(NKern::TimerTicks(100));
 		}
-	L.iPas = aPas;
-	TInt r = Begin(aPas, aMdt, aMdtLen, aPhys, aSize);
-	if (r != KErrNone)
-		Done();
-	return r;
 	}
 
 // a window over [aPhys, aPhys + aLen) in the carve-out, mapped for this one copy
@@ -164,43 +199,49 @@ static TInt Copy(TUint32 aPhys, const TUint8* aData, TUint32 aLen)
 	return KErrNone;
 	}
 
-TInt Pas_Segment(TUint32 aIndex, TUint32 aOffset, const TUint8* aData, TUint32 aLen)
+TInt Pas_Segment(TUint32 aPas, TUint32 aIndex, TUint32 aOffset, const TUint8* aData, TUint32 aLen)
 	{
-	if (!L.iBusy || aIndex >= L.iPhnum || !Loadable(L.iPh[aIndex]))
+	SLoad* l = Find(aPas);								// only this load's owner frees its slot
+	if (!l || aIndex >= l->iPhnum || !Loadable(l->iPh[aIndex]))
 		return KErrArgument;
-	const SPhdr& h = L.iPh[aIndex];
-	TUint32 off = h.iPaddr - L.iBase;
-	if (h.iPaddr < L.iBase || off + h.iMemsz > L.iSize || h.iFilesz > h.iMemsz || aOffset > h.iFilesz
+	const SPhdr& h = l->iPh[aIndex];
+	TUint32 off = h.iPaddr - l->iBase;
+	if (h.iPaddr < l->iBase || off + h.iMemsz > l->iSize || h.iFilesz > h.iMemsz || aOffset > h.iFilesz
 		|| aLen > h.iFilesz - aOffset)
 		return KErrCorrupt;
-	return Copy(L.iPhys + off + aOffset, aData, aLen);
+	return Copy(l->iPhys + off + aOffset, aData, aLen);
 	}
 
-TInt Pas_End()
+TInt Pas_End(TUint32 aPas)
 	{
-	if (!L.iBusy)
+	SLoad* l = Find(aPas);
+	if (!l)
 		return KErrNotReady;
 	TInt r = KErrNone;
-	for (TUint32 i = 0; i < L.iPhnum && r == KErrNone; ++i)	// each segment's tail past its file data is zeros
+	for (TUint32 i = 0; i < l->iPhnum && r == KErrNone; ++i)	// each segment's tail past its file data is zeros
 		{
-		const SPhdr& h = L.iPh[i];
+		const SPhdr& h = l->iPh[i];
 		if (Loadable(h) && h.iMemsz > h.iFilesz)
 			for (TUint32 at = h.iFilesz; at < h.iMemsz && r == KErrNone; at += 0x100000)
-				r = Copy(L.iPhys + h.iPaddr - L.iBase + at, NULL, Min(h.iMemsz - at, 0x100000u));
+				r = Copy(l->iPhys + h.iPaddr - l->iBase + at, NULL, Min(h.iMemsz - at, 0x100000u));
 		}
-	TUint64 args[1] = { L.iPas };
+	TUint64 args[1] = { aPas };
 	if (r == KErrNone)
 		{
 		// TZ checks the segments against the hash and starts the peripheral
-		Kern::Printf("[pas] %d: segments copied; auth_and_reset", L.iPas);
+		Kern::Printf("[pas] %d: segments copied; auth_and_reset", aPas);
 		r = Pil(EAuthReset, Args(1), args, 1, "auth_and_reset");
-		Kern::Printf("[pas] %d: in %08x -> %d", L.iPas, L.iPhys, r);
+		Kern::Printf("[pas] %d: in %08x -> %d", aPas, l->iPhys, r);
 		}
-	Done();
+	Done(l);
 	return r;
 	}
 
-void Pas_Abort() { Done(); }
+void Pas_Abort(TUint32 aPas)
+	{
+	if (SLoad* l = Find(aPas))
+		Done(l);
+	}
 
 TInt Pas_Load(TUint32 aPas, const TUint8* aImage, TUint32 aLen, TUint32 aMdtLen, TUint32 aPhys, TUint32 aSize)
 	{
@@ -208,29 +249,25 @@ TInt Pas_Load(TUint32 aPas, const TUint8* aImage, TUint32 aLen, TUint32 aMdtLen,
 		return KErrCorrupt;
 	TInt r = Pas_Begin(aPas, aImage, aMdtLen, aPhys, aSize);
 	if (r != KErrNone)
-		return r;											// another load owns the loader: never abort it
-	for (TUint32 i = 0; r == KErrNone && i < L.iPhnum; ++i)
+		return r;											// never abort a load Pas_Begin didn't give us
+	const SLoad* l = Find(aPas);
+	for (TUint32 i = 0; r == KErrNone && i < l->iPhnum; ++i)
 		{
-		const SPhdr& h = L.iPh[i];
+		const SPhdr& h = l->iPh[i];
 		if (!Loadable(h))
 			continue;
-		r = h.iOffset + h.iFilesz > aLen ? KErrCorrupt : Pas_Segment(i, 0, aImage + h.iOffset, h.iFilesz);
+		r = h.iOffset + h.iFilesz > aLen ? KErrCorrupt : Pas_Segment(aPas, i, 0, aImage + h.iOffset, h.iFilesz);
 		}
 	if (r == KErrNone)
-		return Pas_End();
-	Pas_Abort();
+		return Pas_End(aPas);
+	Pas_Abort(aPas);
 	return r;
 	}
 
 // Linux qcom_scm_pas_shutdown: PIL service 2, command 6, one value argument (peripheral ID).
 TInt Pas_Shutdown(TUint32 aPas)
 	{
-	if (L.iBusy)
-		{
-		if (L.iPas != aPas)
-			return KErrInUse;
-		Done();
-		}
+	Pas_Abort(aPas);									// a load half-way is dropped
 	TUint64 args[1] = { aPas };
 	return Pil(6, Args(1), args, 1, "shutdown");
 	}

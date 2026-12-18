@@ -150,17 +150,17 @@ TInt Adsp_Load(TInt aOp, TInt aSegment, TUint32 aOffset, const TUint8* aData, TU
 	case 1:
 		if (Step != 1 || Error)
 			return KErrNotReady;
-		r = Pas_Segment(aSegment, aOffset, aData, aLen);
+		r = Pas_Segment(KPasAdsp, aSegment, aOffset, aData, aLen);
 		if (r != KErrNone)
 			{
-			Pas_Abort();
+			Pas_Abort(KPasAdsp);
 			return Fail(r, "pas segment");
 			}
 		return KErrNone;
 	case 2:
 		if (Step != 1 || Error)
 			return KErrNotReady;
-		if ((r = Pas_End()) != KErrNone)
+		if ((r = Pas_End(KPasAdsp)) != KErrNone)
 			return Fail(r, "auth_and_reset");
 		Step = 2;
 		if (!Queue)

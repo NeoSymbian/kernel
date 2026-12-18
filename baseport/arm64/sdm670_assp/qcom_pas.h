@@ -13,7 +13,8 @@ TInt Pas_Load(TUint32 aPas, const TUint8* aImage, TUint32 aLen, TUint32 aMdtLen,
 
 // The same in steps, for an image too big to hold at once. Begin: the .mdt (headers + hash) to TZ (init_image,
 // mem_setup). Segment: aLen bytes of program header aIndex's file data at aOffset into the carve-out. End: the zero
-// tails, then auth_and_reset. One load at a time (KErrInUse); Abort drops a load that failed half-way.
+// tails, then auth_and_reset. One load at a time: Begin waits up to 10 s for another to end, then KErrInUse; Abort
+// drops a load that failed half-way.
 TInt Pas_Begin(TUint32 aPas, const TUint8* aMdt, TUint32 aMdtLen, TUint32 aPhys, TUint32 aSize);
 TInt Pas_Segment(TUint32 aIndex, TUint32 aOffset, const TUint8* aData, TUint32 aLen);
 TInt Pas_End();

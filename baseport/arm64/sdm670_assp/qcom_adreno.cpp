@@ -499,9 +499,7 @@ static TInt Zap(const TNeoGpuFw& aFw)
 	TUint32 phoff = Word(mdt.iData + 28), phnum = mdt.iData[44] | mdt.iData[45] << 8;
 	if (phoff + 32 * phnum > mdt.iLen)
 		return KErrCorrupt;
-	TInt r;
-	for (TInt i = 0; (r = Pas_Begin(KZapPas, mdt.iData, mdt.iLen, KZapPhys, KZapSize)) == KErrInUse && i < 50; ++i)
-		NKern::Sleep(NKern::TimerTicks(100));					// the ADSP or Venus may be loading
+	TInt r = Pas_Begin(KZapPas, mdt.iData, mdt.iLen, KZapPhys, KZapSize);	// waits out the ADSP's or Venus's load
 	if (r != KErrNone)
 		return r;
 	for (TUint32 i = 0; i < phnum && r == KErrNone; ++i)

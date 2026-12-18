@@ -128,11 +128,19 @@ static TInt Begin(TUint32 aPas, const TUint8* aMdt, TUint32 aMdtLen, TUint32 aPh
 	return KErrNone;
 	}
 
+const TInt KBusyPolls = 100;								// 10 s: the ADSP streams its segments from HWHUB
+
 TInt Pas_Begin(TUint32 aPas, const TUint8* aMdt, TUint32 aMdtLen, TUint32 aPhys, TUint32 aSize)
 	{
+	// another load is waited out (the GPU's zap, the ADSP, IPA and Venus may all load at boot since the GPU auto-start)
 	TUint32 idle = 0;
-	if (!__e32_atomic_cas_ord32(&L.iBusy, &idle, 1))
-		return KErrInUse;
+	for (TInt i = 0; !__e32_atomic_cas_ord32(&L.iBusy, &idle, 1); ++i)
+		{
+		if (i == KBusyPolls)
+			return KErrInUse;
+		idle = 0;
+		NKern::Sleep(NKern::TimerTicks(100));
+		}
 	L.iPas = aPas;
 	TInt r = Begin(aPas, aMdt, aMdtLen, aPhys, aSize);
 	if (r != KErrNone)

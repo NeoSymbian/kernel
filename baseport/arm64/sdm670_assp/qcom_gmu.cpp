@@ -441,12 +441,13 @@ static void OobClear(TOob aSet) { R(EH2gSet) = 1u << (aSet + 8); }
 // index, DCVS_BW_SETTING 0xff (the firmware decides), the DCVS OOB set and cleared, DCVS_RETURN 0 = done; then the
 // CPU's gfx-mem vote for the level (A615: the GMU doesn't scale the bus)
 static TInt Level, Cap, Fixed;									// perf-table indices (0 = off): now, thermal cap, "fix N"
-static TBool Governor = ETrue, BwOn;
+static TBool Governor = ETrue, BwOn = ETrue;
 static TInt BwErr = 1;											// 1: never voted
 static TUint32 Changes, DcvsErrs, BusyPct, Throttles;
 
-// shortcut: off by default ("gpu dcvs bw on"): SH0/MC0 carry the whole AP's DDR vote, ours replaces the CPUs' (the IPA
-// lesson, C5b) and ACV can't be expressed; default on once qcom_rpmh.cpp aggregates votes per client.
+// shortcut: on by default since the GPU auto-start ("gpu dcvs bw off" to stop), though SH0/MC0 carry the whole AP's DDR
+// vote, ours replaces the CPUs' (the IPA lesson, C5b) and ACV can't be expressed; fix once qcom_rpmh.cpp aggregates
+// votes per client.
 static void BwVote(TInt aLevel)
 	{
 	TInt r = Bcm_Vote("SH0", 0, GxKBps[aLevel], 16);			// the BCMs' nodes: qns_llcc 16-byte, ebi 4-byte ports
@@ -709,14 +710,21 @@ static const TNeoGpuFw* KeptFw;								// d_gpu.cpp's images, kept for the boot:
 TInt NeoGpuHw_Start(const TNeoGpuFw& aFw)
 	{
 	KeptFw = &aFw;
-	if (Step == 4)
-		return KErrNone;
-	if (Step)
-		return Error ? Error : KErrInUse;						// shortcut: a failed boot stays failed until a reboot
-	Error = 0;
-	TInt r = KErrNone, x;
-	XTRAP(x, XT_DEFAULT, r = Boot(aFw));						// a refused register (a hypervisor's abort) fails the boot
-	return x ? Fail(x, "trap") : r;
+	if (Step != 4)
+		{
+		if (Step)
+			return Error ? Error : KErrInUse;					// shortcut: a failed boot stays failed until a reboot
+		Error = 0;
+		TInt r = KErrNone, x;
+		XTRAP(x, XT_DEFAULT, r = Boot(aFw));					// a refused register (a hypervisor's abort) fails the boot
+		if (x || r != KErrNone)
+			return x ? Fail(x, "trap") : r;
+		}
+	// the CP at once, as the monitor's "gpu cp" (a no-op once it runs): an installed phone has no console
+	TInt r = Adreno_Init(aFw, EFalse);
+	if (r != KErrNone)
+		Kern::Printf("[gmu] cp start -> %d (the monitor: gpu cp [secvid])", r);
+	return r;
 	}
 
 TInt NeoGpuHw_Param(TUint32 aParam, TUint64& aValue)
@@ -867,12 +875,13 @@ static TA64DevState GpuStatus(TDes8& aDetail)
 	{
 	A64Device_Format(aDetail, "step %d", Step);
 	if (Step == 4)
-		A64Device_Format(aDetail, ": GX on, GMU firmware %08x, %d MHz top", FwVersion, MaxMhz);
+		A64Device_Format(aDetail, ": GX on, GMU firmware %08x, %d MHz top, cp %s", FwVersion, MaxMhz,
+			Adreno_Running() ? "running" : "off");
 	if (Error)
 		{
 		A64Device_Format(aDetail, "; failed: %s (%d)", ErrWhat, Error);
 		return EA64DevError;
 		}
-	return Step == 0 ? EA64DevOff : Step == 4 ? EA64DevPartial : EA64DevStarting;	// partial: no CP yet (GX3)
+	return Step == 0 ? EA64DevOff : Step != 4 ? EA64DevStarting : Adreno_Running() ? EA64DevOk : EA64DevPartial;
 	}
 A64_DEVICE("gpu", "GPU (Adreno 615)", "qcom_gmu", GpuStatus);

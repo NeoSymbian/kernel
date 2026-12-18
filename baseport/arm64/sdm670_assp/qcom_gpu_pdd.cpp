@@ -2,7 +2,7 @@
 // qcom_gpu_pdd.cpp -- the NeoGpu LDD's hardware hooks (neo_gpu_hw.h, GX4) over the Adreno 615's address spaces and CP
 // (qcom_adreno.h, GX2 + GX3). A channel's address space is an Adreno TTBR0 table; a job's command buffers go into the
 // ring one IB each, and the job retires when its last IB's fence does. SUBMIT answers KErrNotReady until the CP runs
-// (the monitor's "gpu cp" today).
+// (GPUINIT's start runs it since the auto-start; the monitor's "gpu cp" for debugging).
 // GX5: SUBMIT only queues the job; the NeoGpu DFC (also the Adreno layer's retire and watchdog thread) puts IBs into
 // the ring while there is room, so a full ring (or a CPU-switch wait, a recovery, an idle collapse) holds the job
 // instead of failing it. After a hang the job holding the hung fence fails with KErrAbort; the later ones in the

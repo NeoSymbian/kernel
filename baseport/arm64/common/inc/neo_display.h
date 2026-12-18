@@ -62,7 +62,7 @@ enum TNeoDisplayRequest
 	};
 const TUint KNeoDisplayCancelVsync = 1, KNeoDisplayCancelPresented = 2;	// DoCancel mask bits
 
-const TInt KNeoDisplayMaxBuffers = 8;						// allocated + imported, per channel (3 before DP4)
+const TInt KNeoDisplayMaxBuffers = 12;						// allocated + imported, per channel (3 before DP4, 8 before DP5)
 const TUint32 KNeoDisplayFormatXrgb8888 = 0x34325258;		// DRM fourcc 'XR24': 32 bpp, B G R x in memory; v1's only format
 // DP5, with KNeoDisplayCapVideo: DRM fourcc 'NV12', 8-bit 4:2:0: iHeight lines of Y (iStride bytes each), then
 // iHeight / 2 lines of interleaved Cb Cr (iStride bytes each) right after them

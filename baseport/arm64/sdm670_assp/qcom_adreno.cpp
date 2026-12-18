@@ -524,7 +524,7 @@ static TInt Zap(const TNeoGpuFw& aFw)
 
 static TInt Secure(const TNeoGpuFw& aFw, TBool aSecvid)
 	{
-	if (ZapErr == 1)											// once: a refusal isn't retried
+	if (ZapErr == 1 || ZapErr == KErrInUse)						// once: a refusal isn't retried, a busy loader is
 		{
 		ZapErr = Zap(aFw);
 		ZapLoaded = ZapErr == KErrNone;

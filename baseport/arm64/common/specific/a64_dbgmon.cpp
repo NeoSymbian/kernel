@@ -7,7 +7,7 @@
 //   help | log | lastlog | drivers (the device registry, a64_device.h) | peek <phys> [n] | poke <phys> <val> | spmi r <sid> <addr> | spmi w <sid> <addr> <val>
 //   rpmh <bcm> (vote a bus clock manager, Pixel) | scm | smem | fw ls|sha | smp2p | qmp | mss | glink (telephony, Pixel: qcom_telmon.cpp) | venus (qcom_venus.cpp) | dpu (qcom_dpu.cpp) | gpu (qcom_gmu.cpp) | cmddb <name> (lookup only)
 //   blk info | blk gpt | blk read <lba> [n] | blk dump <lba> <n> | blk put <lba> <n> (vendor_a/_b, DISK_C=2) | slot | slot ok (dry run) | slot ok now | slot boot (dry run) | touch | keys | threads | cpus | cpufreq | tap <x> <y> | swipe <x1> <y1> <x2> <y2> [moves [ms]]
-//   key <scancode> | type <text> | shot | reboot | poweroff | fastboot | thermal | rtc | date <unix UTC s> [UTC offset s]
+//   key <scancode> | type <text> | shot | reboot [bootloader] | poweroff | fastboot | thermal | rtc | date <unix UTC s> [UTC offset s]
 // "shot" sends "SHOT <w> <h>\n" and then w*h*4 bytes of BGRX pixels; "blk dump" sends "DUMP <n>\n", n*512 raw bytes,
 // then a text line with their SHA-256; every other answer is text, ending "\n.\n".
 // Debug builds only, on a development phone: peek/poke/spmi w reach any register.
@@ -751,7 +751,8 @@ void A64Mon_Line(const TDesC8& aLine, TMonWrite aWrite)
 		}
 	else if (Eq(c, "shot"))
 		Shot();
-	else if (Eq(c, "fastboot"))
+	// "reboot bootloader" (adb's words) means fastboot: a plain reboot clears the reason and boots the installed slot
+	else if (Eq(c, "fastboot") || (Eq(c, "reboot") && argc >= 2 && (Eq(arg[1], "bootloader") || Eq(arg[1], "fastboot"))))
 		{
 		Say("rebooting to fastboot");
 		A64_RebootToFastboot();

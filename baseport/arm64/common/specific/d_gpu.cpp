@@ -102,6 +102,7 @@ const TUint32 KWaitFlags = KNeoGpuWaitAll | KNeoGpuWaitForSubmit | KNeoGpuWaitAv
 
 struct SFence { TUint32 iRefs; TBool iDone; TInt iResult; };
 struct SBo { SBo* iNext; DChunk* iChunk; TLinAddr iKern; TUint32 iPhys, iSize, iFlags; TInt iRefs, iReaders, iWriters; };
+static inline TBool BoCached(const SBo* aB) { return (aB->iFlags & KCacheMask) == KNeoGpuBoCached; }	// GEM_NEW'd or foreign
 struct SMap { SMap* iNext; SBo* iBo; TUint64 iIova; TInt iRefs; TUint32 iHandle, iMark; };
 struct SJob;
 struct SQueue { SQueue* iNext; TUint32 iId, iPrio, iFlags, iSeqno, iRetired, iFaults, iFaultSeq; TInt iRefs; SJob* iJobs; };
@@ -713,6 +714,8 @@ static TInt SyncobjWaiter(SCtx* aC, SWaiter& aW, const TUint32* aHandles, const 
 	}
 
 // ---- the ops (lock held)
+static void BoSync(const SBo* aB, TUint32 aOffset, TUint32 aStride, TUint32 aBytes, TUint32 aRows, TBool aInvalidate);
+
 static TInt GemNew(SCtx* aC, TNeoGpuGemNew& aN)
 	{
 	TUint32 cache = aN.iFlags & KCacheMask;
@@ -720,7 +723,7 @@ static TInt GemNew(SCtx* aC, TNeoGpuGemNew& aN)
 		&& cache != KNeoGpuBoCachedCoherent) || !aN.iSize || aN.iSize > KMaxBoSize)
 		return KErrArgument;
 	if (cache == KNeoGpuBoCachedCoherent)
-		return KErrNotSupported;							// v1: write-combined buffers only (neo_gpu.h)
+		return KErrNotSupported;							// the Adreno doesn't snoop (neo_gpu.h): CACHED, maintained, instead
 	TUint32 size = ((TUint32)aN.iSize + 0xfff) & ~0xfffu;
 	SBo* b = (SBo*)Kern::AllocZ(sizeof(SBo));
 	if (!b)
@@ -728,7 +731,7 @@ static TInt GemNew(SCtx* aC, TNeoGpuGemNew& aN)
 	TChunkCreateInfo info;
 	info.iType = TChunkCreateInfo::ESharedKernelMultiple;
 	info.iMaxSize = size;
-	info.iMapAttr = EMapAttrBufferedNC;						// write-combined, the CPU's and the user's mappings both
+	info.iMapAttr = cache == KNeoGpuBoCached ? EMapAttrCachedMax : EMapAttrBufferedNC;	// the CPU's and the user's mappings
 	info.iOwnsMemory = ETrue;
 	TUint32 attr = 0;
 	SMap* m = NULL;
@@ -740,6 +743,7 @@ static TInt GemNew(SCtx* aC, TNeoGpuGemNew& aN)
 		memclr((TAny*)b->iKern, size);
 		b->iSize = size;
 		b->iFlags = aN.iFlags;
+		BoSync(b, 0, size, size, 1, EFalse);				// GL5: no dirty zero may land on the GPU's writes later
 		r = MapBo(aC, b, m);
 		}
 	TInt h = r == KErrNone ? TablePut(aC->iBos, m) : r;
@@ -820,7 +824,7 @@ static void DcRows(TLinAddr aBase, TUint32 aStride, TUint32 aBytes, TUint32 aRow
 
 static void BoSync(const SBo* aB, TUint32 aOffset, TUint32 aStride, TUint32 aBytes, TUint32 aRows, TBool aInvalidate)
 	{
-	if ((aB->iFlags & KBoForeign) && aBytes && aRows)		// GEM_NEW buffers are write-combined
+	if (BoCached(aB) && aBytes && aRows)					// write-combined buffers need nothing
 		DcRows(aB->iKern + aOffset, aStride, aBytes, aRows, aInvalidate);
 	}
 
@@ -996,6 +1000,9 @@ static TInt Submit(SCtx* aC, TNeoGpuSubmit& aS, const TNeoGpuSubmitBo* aBos, con
 	++aC->iRefs;
 	for (TInt i = 0; i < nBos; ++i)
 		{
+		const SBo* b = j->iMaps[i]->iBo;
+		if (!(b->iFlags & KBoForeign))						// GL5: a cached GEM_NEW buffer, the CPU's writes out first
+			BoSync(b, 0, b->iSize, b->iSize, 1, EFalse);	// (imports keep GX8's rows: their owner cleans what it wrote)
 		++j->iMaps[i]->iRefs;
 		if (j->iWrites[i])
 			++j->iMaps[i]->iBo->iWriters;
@@ -1458,7 +1465,7 @@ TInt DNeoGpuChannel::Control(TInt aFn, TAny* a1)
 				}
 			else
 				r = Block(w, p.iTimeoutNs);
-			if (r == KErrNone)								// GX8: a cached import, before the CPU reads the GPU's writes
+			if (r == KErrNone)								// GX8, GL5: a cached buffer, before the CPU reads the GPU's writes
 				BoSync(m->iBo, 0, m->iBo->iSize, m->iBo->iSize, 1, ETrue);
 			}
 		Kern::MutexSignal(*GpuLock);
@@ -1468,7 +1475,7 @@ TInt DNeoGpuChannel::Control(TInt aFn, TAny* a1)
 		{
 		Kern::MutexWait(*GpuLock);
 		SMap* m = (SMap*)TableGet(c->iBos, byValue);
-		if (m)												// GX8: a cached import, the CPU's writes out for the GPU
+		if (m)												// GX8, GL5: a cached buffer, the CPU's writes out for the GPU
 			BoSync(m->iBo, 0, m->iBo->iSize, m->iBo->iSize, 1, EFalse);
 		Kern::MutexSignal(*GpuLock);
 		return m ? KErrNone : KErrBadHandle;

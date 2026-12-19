@@ -499,7 +499,7 @@ static TInt Zap(const TNeoGpuFw& aFw)
 	TUint32 phoff = Word(mdt.iData + 28), phnum = mdt.iData[44] | mdt.iData[45] << 8;
 	if (phoff + 32 * phnum > mdt.iLen)
 		return KErrCorrupt;
-	TInt r = Pas_Begin(KZapPas, mdt.iData, mdt.iLen, KZapPhys, KZapSize);	// waits out the ADSP's or Venus's load
+	TInt r = Pas_Begin(KZapPas, mdt.iData, mdt.iLen, KZapPhys, KZapSize);	// beside the ADSP's or Venus's load
 	if (r != KErrNone)
 		return r;
 	for (TUint32 i = 0; i < phnum && r == KErrNone; ++i)
@@ -510,16 +510,16 @@ static TInt Zap(const TNeoGpuFw& aFw)
 			continue;											// not a load segment, the hash segment, or no file data
 		const TUint8* data = i < (TUint32)KNeoGpuZapSegs && aFw.iZapSeg[i].iData && aFw.iZapSeg[i].iLen >= filesz ?
 			aFw.iZapSeg[i].iData : off + filesz <= mdt.iLen ? mdt.iData + off : NULL;	// .bNN, else a whole ELF
-		r = data ? Pas_Segment(i, 0, data, filesz) : KErrNotFound;
+		r = data ? Pas_Segment(KZapPas, i, 0, data, filesz) : KErrNotFound;
 		if (!data)
 			Kern::Printf("[adreno] zap: segment %d (%d bytes) not loaded by GPUINIT", i, filesz);
 		}
 	if (r != KErrNone)
 		{
-		Pas_Abort();
+		Pas_Abort(KZapPas);
 		return r;
 		}
-	return Pas_End();
+	return Pas_End(KZapPas);
 	}
 
 static TInt Secure(const TNeoGpuFw& aFw, TBool aSecvid)

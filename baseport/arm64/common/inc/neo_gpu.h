@@ -78,8 +78,13 @@ enum TNeoGpuParamId
 struct TNeoGpuParam { TUint32 iPipe; TUint32 iParam; TUint64 iValue; TUint32 iLen; TUint32 iPad; };
 const TUint32 KNeoGpuPipe3d0 = 0x10;						// MSM_PIPE_3D0, what Mesa sends (0 is taken too)
 
-// MSM_BO_*: same values. v1 makes write-combined buffers only: CACHED_COHERENT is refused (KErrNotSupported), CACHED
-// and UNCACHED are taken as WC. shortcut: WC only, cached buffers (CPU_PREP/FINI maintenance) when a user needs them.
+// MSM_BO_*: same values. WC (and UNCACHED, taken as WC) buffers need no cache maintenance. CACHED (GL5) buffers are
+// mapped cacheable for the CPU, but the Adreno doesn't snoop (no dma-coherent on its SMMU in the DTB), so the driver
+// keeps them coherent: every SUBMIT that lists one cleans it (the CPU's writes reach memory before the GPU reads),
+// and GEM_CPU_PREP invalidates it once the GPU is done (the CPU then reads the GPU's writes, not stale lines). So the
+// CPU must call GEM_CPU_PREP before it reads what the GPU wrote, and must not touch the buffer while a submit runs.
+// CACHED_COHERENT (hardware coherence) is refused (KErrNotSupported): freedreno's probe then keeps its command
+// buffers and fence page WC.
 const TUint32 KNeoGpuBoScanout = 0x00000001;				// also importable by the display (d_display)
 const TUint32 KNeoGpuBoGpuReadOnly = 0x00000002;
 const TUint32 KNeoGpuBoCached = 0x00010000;
@@ -108,8 +113,9 @@ struct TNeoGpuShare { TUint32 iHandle; TInt32 iChunk; };
 // GX8: the Adreno doesn't snoop the CPU's caches (its SMMU maps everything normal non-cacheable, qcom_smmu.cpp), so a
 // cached buffer (an imported display buffer) needs maintenance around the GPU's use: CLEAN what the CPU wrote before
 // the GPU reads it; FLUSH (clean + invalidate) what the GPU will write, before the submit (no dirty line may land on
-// it later) and after its fence (no stale line may be read). iRows rows of iBytes from iOffset, iStride apart. Buffers
-// made by GEM_NEW are write-combined: nothing to do. GEM_CPU_PREP / GEM_CPU_FINI do the same for the whole buffer.
+// it later) and after its fence (no stale line may be read). iRows rows of iBytes from iOffset, iStride apart. WC
+// buffers: nothing to do. GEM_CPU_PREP (flush) / GEM_CPU_FINI (clean) do the same for the whole buffer. A CACHED
+// buffer made by GEM_NEW is also cleaned whole at every SUBMIT that lists it; an imported one is not (its rows are).
 const TUint32 KNeoGpuSyncClean = 1, KNeoGpuSyncFlush = 2;
 struct TNeoGpuGemSync { TUint32 iHandle; TUint32 iOp; TUint32 iOffset; TUint32 iStride; TUint32 iBytes; TUint32 iRows; };
 
